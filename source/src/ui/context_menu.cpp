@@ -31,7 +31,7 @@ std::optional<Glyph> commandIcon(UINT command, std::wstring_view label, bool mod
         if (label == tr(L"更多")) return Glyph::Overflow;
         break;
     case LongImageReading: return Glyph::LongImageEnter;
-    case WebtoonReading: return Glyph::Webtoon;
+    case WebtoonReading: case ToggleDefaultWebtoon: return Glyph::Webtoon;
     case InspectPixel: return Glyph::Palette;
     case TogglePick: return Glyph::Bookmark;
     case ComparePin: return Glyph::Compare;

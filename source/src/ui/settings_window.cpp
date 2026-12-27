@@ -104,18 +104,22 @@ enum class Field { Language, Theme, SystemDefaults, WindowCorners, WindowLayout,
                    DiagnosticGuide, CopyEnvironment, DefaultWebtoon, CustomReadingWheel, ReadingWheel, ReadingDetection, ReadingScrollbar, ReadingReminder, RememberReading, AutoQr, VisionToolbar, VisionSetup, ReadingTools, LivePhotoPlayback, CornerDetails, CornersBack,
                    GitHubReleases, MenuTool, MenuOther, MenuReset, DefaultReadingWidth,
                    DragSpeed, ReadingDragSpeed, UpdateCheck, AutoUpdate, UpdatePackage, UpdateReminder,
-                   ReleaseNotes, CornerOverrideFirst };
+                   ReleaseNotes, ShowBorderlessBottomBar, CornerOverrideFirst };
 constexpr std::array cornerOverrideLabels{L"跟随全局", L"圆角", L"直角"};
 constexpr std::array cornerTargetLabels{
     L"主窗口", L"设置窗口", L"图片编辑器", L"图片信息", L"颜色选择窗口", L"文件操作窗口", L"导出窗口",
     L"快捷键编辑窗口", L"压缩包密码窗口", L"OCR 设置窗口", L"OCR 结果窗口", L"OCR 浮窗", L"导航器浮窗",
-    L"右键菜单和子菜单", L"设置下拉菜单", L"无边框标题浮窗", L"识图与长图浮条", L"长图阅读提醒",
+    L"右键菜单和子菜单", L"设置下拉菜单", L"上拖动栏圆角", L"识图与长图浮条", L"长图阅读提醒",
     L"动图控制栏", L"工具提示", L"系统消息与文件对话框"
 };
 static_assert(cornerTargetLabels.size() == cornerKeys.size());
 
 constexpr int cornerOverrideIndex(Field field) {
     return static_cast<int>(field) - static_cast<int>(Field::CornerOverrideFirst);
+}
+
+constexpr bool isTitleBarCorners(Field field) {
+    return cornerOverrideIndex(field) == static_cast<int>(CornerTarget::BorderlessTitle);
 }
 
 std::span<const wchar_t* const> choiceLabels(Field field) {
@@ -178,19 +182,21 @@ constexpr std::array sectionTitles{
 };
 
 Section sectionOf(const Row& row) {
+    if (isTitleBarCorners(row.field)) return Section::Borderless;
     switch (row.field) {
     case Field::WindowCorners: case Field::CornerDetails: case Field::WindowLayout: case Field::Toolbar: case Field::ShowZoomSlider: case Field::ZoomWithWindow:
     case Field::ShowZoom: case Field::ShowInfo: case Field::Theme:
         return Section::Layout;
     case Field::CanvasColor: case Field::CanvasBackground: case Field::Background: case Field::ImageShadow:
         return Section::Canvas;
-    case Field::BorderlessBackground: case Field::BorderlessTitle: return Section::Borderless;
+    case Field::BorderlessBackground: case Field::BorderlessTitle: case Field::ShowBorderlessBottomBar:
+        return Section::Borderless;
     case Field::Overview: case Field::ShowThumbnails: case Field::PinThumbnails: return Section::Navigation;
     case Field::AnimationBar: case Field::AnimationBarThumbnails: return Section::Animation;
     case Field::Wheel: case Field::WheelZoom: case Field::FreePan: case Field::DragSpeed: return Section::Zoom;
     case Field::Loop: case Field::BrowsePolicy: return Section::Browsing;
     case Field::DefaultWebtoon: case Field::CustomReadingWheel: case Field::ReadingWheel:
-    case Field::ReadingDragSpeed:
+    case Field::ReadingDragSpeed: case Field::ReadingTools:
     case Field::ReadingDetection: case Field::ReadingScrollbar: case Field::ReadingReminder:
     case Field::RememberReading: case Field::DefaultReadingWidth: return Section::LongImageReading;
     case Field::EmbeddedIcc: case Field::DisplayIcc: case Field::ShowHdrButton: case Field::SrgbFallback: return Section::Color;
@@ -206,7 +212,7 @@ Section sectionOf(const Row& row) {
     case Field::CompressionEnabled: case Field::CompressionPercent: case Field::CompressionLimit: return Section::Compression;
     case Field::DeleteMode: case Field::ConfirmDelete: return Section::FileActions;
     case Field::WallpaperMode: return Section::Output;
-    case Field::AutoQr: case Field::VisionToolbar: case Field::VisionSetup: case Field::ReadingTools: case Field::LivePhotoPlayback:
+    case Field::AutoQr: case Field::VisionToolbar: case Field::VisionSetup: case Field::LivePhotoPlayback:
         return Section::ImageRecognition;
     case Field::MenuDiagnostics: case Field::DiagnosticFolder: case Field::DiagnosticGuide: case Field::CopyEnvironment:
         return Section::Diagnostics;
@@ -244,7 +250,7 @@ constexpr std::array baseRows{
     Row{Page::Appearance, Field::CanvasColor, L"画布底色", L"设置图片周围的纯色背景。", true},
     Row{Page::Appearance, Field::CanvasBackground, L"画布背景", L"选择整片画布使用纯色或棋盘格。", true},
     Row{Page::Appearance, Field::Background, L"图片透明区域背景", L"画布为纯色时，透明像素可单独显示棋盘格。", true},
-    Row{Page::Appearance, Field::BorderlessBackground, L"无边框窗口背景", L"为无边框模式单独选择纯色、棋盘格或透明。", true},
+    Row{Page::Appearance, Field::BorderlessBackground, L"无边框窗口背景", L"默认透明，也可选择纯色或棋盘格。", true},
     Row{Page::Appearance, Field::ImageShadow, L"图片阴影", L"在图片边缘外侧绘制阴影。", true, &Preferences::imageShadow},
     Row{Page::Appearance, Field::ShowInfo, L"显示图片尺寸与文件大小", L"显示在底栏左侧。", true, &Preferences::showImageInfo},
     Row{Page::Browsing, Field::Wheel, L"鼠标滚轮", L"Ctrl + 滚轮始终缩放，适应宽度模式下可滚动长图。", true},
@@ -312,7 +318,7 @@ constexpr std::array baseRows{
     Row{Page::About, Field::GitHubReleases, L"版本与架构", L"", true},
     Row{Page::Appearance, Field::ShowThumbnails, L"显示目录缩略图带", L"在底栏上方显示缩略图。", true, &Preferences::showThumbnails},
     Row{Page::Appearance, Field::PinThumbnails, L"固定目录缩略图带", L"关闭后，鼠标靠近窗口底部时淡入，移开后淡出。", true, &Preferences::pinThumbnails},
-    Row{Page::Advanced, Field::ReadingTools, L"识图与长图浮条", L"固定小浮条贴在标题栏下方。固定自动隐藏会先显示工具，再渐隐。自由拖动模式可抓住工具条左侧，收起时贴到最近的边缘。", true},
+    Row{Page::Browsing, Field::ReadingTools, L"识图与长图浮条", L"固定小浮条贴在标题栏下方。固定自动隐藏会先显示工具，再渐隐。自由拖动模式可抓住工具条左侧，收起时贴到最近的边缘。", true},
 };
 
 bool isMenuVisibility(const Row& row) {
@@ -367,18 +373,22 @@ constexpr auto rows = [] {
     constexpr size_t menuStart = baseRows.size() + shortcutActions.size() + 1 + cornerKeys.size();
     constexpr size_t browsingStart = menuStart + additionalMenuRows.size();
     constexpr size_t updateStart = browsingStart + additionalBrowsingRows.size();
-    std::array<Row, updateStart + updateRows.size()> result{};
+    std::array<Row, updateStart + updateRows.size() + 1> result{};
     std::ranges::copy(baseRows, result.begin());
     for (size_t i = 0; i < shortcutActions.size(); ++i)
         result[baseRows.size() + i] = {Page::Shortcuts, Field::Shortcut, shortcutActions[i].label, L"", true, nullptr, i};
     constexpr size_t back = baseRows.size() + shortcutActions.size();
     result[back] = {Page::Appearance, Field::CornersBack, L"返回外观", L"", true};
-    for (size_t i = 0; i < cornerKeys.size(); ++i)
-        result[back + 1 + i] = {Page::Appearance,
-            static_cast<Field>(static_cast<int>(Field::CornerOverrideFirst) + i), cornerTargetLabels[i], L"", true};
+    for (size_t i = 0; i < cornerKeys.size(); ++i) {
+        const auto field = static_cast<Field>(static_cast<int>(Field::CornerOverrideFirst) + i);
+        result[back + 1 + i] = {Page::Appearance, field, cornerTargetLabels[i],
+            isTitleBarCorners(field) ? L"无边框标题浮窗在窗口上方或内部时均生效。" : L"", true};
+    }
     std::ranges::copy(additionalMenuRows, result.begin() + menuStart);
     std::ranges::copy(additionalBrowsingRows, result.begin() + browsingStart);
     std::ranges::copy(updateRows, result.begin() + updateStart);
+    result.back() = {Page::Appearance, Field::ShowBorderlessBottomBar, L"显示无边框底部工具栏",
+        L"鼠标移到图片下沿时显示。关闭后始终隐藏。", true, &Preferences::showBorderlessBottomBar};
     return result;
 }();
 static_assert(rowBase + rows.size() <= associationSelect);
@@ -1323,7 +1333,8 @@ struct SettingsWindow::Impl {
                 (!nativeHdrDisplayAvailable || windows10BaselineForced())) continue;
             if (showingFormats() && row.page != Page::Image) continue;
             const bool cornerDetail = cornerOverrideIndex(row.field) >= 0 || row.field == Field::CornersBack;
-            if (term.empty() && cornerDetail != (active == Page::Appearance && editingCorners)) continue;
+            // The same control belongs to both Appearance views and appears only once in search.
+            if (term.empty() && !isTitleBarCorners(row.field) && cornerDetail != (active == Page::Appearance && editingCorners)) continue;
             if (!term.empty() && row.field == Field::CornersBack) continue;
             const bool formatSearch = !term.empty() && row.field == Field::Formats &&
                 (showingFormats() || term == associationTerm || std::ranges::any_of(supportedImageExtensions(), [&](auto ext) {

@@ -178,6 +178,10 @@ float App::activeWebtoonPageWidth() const {
 
 double App::readingOffset() const {
     if (inWebtoon()) return webtoon_->offset();
+    if (!reading() && borderless_) {
+        const double limit = readingLimit();
+        return std::clamp(limit / 2 - view_.pan.y, 0.0, limit);
+    }
     return view_.readingOffset(canvasSize(), firstFramePixels_ ? firstFrameImageSize_ : imageSize());
 }
 
@@ -187,6 +191,13 @@ double App::readingLimit() const {
 }
 
 void App::setReadingOffset(double offset) {
+    if (!reading() && borderless_) {
+        const double limit = readingLimit();
+        view_.pan.y = limit / 2 - std::clamp(offset, 0.0, limit);
+        view_.clamp(canvasSize(), imageSize());
+        scheduleVision();
+        return;
+    }
     scheduleProgress();
     if (inWebtoon()) {
         webtoon_->scroll(offset);
@@ -205,7 +216,10 @@ void App::beginReading(Point image) {
         view_.setMode(ZoomMode::Reading, canvasSize(), image);
         chooseReadingWidth(prefs_.readingWidth);
         if (prefs_.readingTools == ReadingToolsMode::Timed) readingDirectAt_ = GetTickCount64();
-        if (borderless_) revealBorderlessTitle();
+        if (borderless_) {
+            fitBorderlessFrame();
+            revealBorderlessTitle();
+        }
         if (cachedPngSource_) hideFirstFrame();
     }
     layoutReadingHint();
@@ -224,6 +238,7 @@ void App::endReading() {
     view_.pan = transformed ? View::Pan{} : previous.pan;
     if (transformed && previous.mode == ZoomMode::Width) view_.setMode(ZoomMode::Width, canvasSize(), imageSize());
     view_.clamp(canvasSize(), imageSize());
+    if (borderless_) fitBorderlessFrame(previous.mode == ZoomMode::Cover ? 0.f : view_.scale(canvasSize(), imageSize()));
     layoutReadingHint();
 }
 
@@ -235,8 +250,8 @@ void App::considerReading(const Image& image, bool ready) {
     const auto oriented = view_.orientedSize(source);
     const float width = View::readingCanvasWidth(size, prefs_.readingWidth, dpi_, oriented.x,
                                                  readingValue(prefs_, prefs_.readingWidth));
-    const bool eligible = oriented.x > 0 && width > 0 && size.y > 0 &&
-        oriented.y >= oriented.x * 2.5f && oriented.y * (width / oriented.x) > size.y;
+    const bool eligible = hasLongAspect(oriented) && width > 0 && size.y > 0 &&
+        oriented.y * (width / oriented.x) > size.y;
     if (!skipAutoReading_ && !slideshow_ && eligible && !reading() &&
         (carryReading_ || prefs_.longImageDetection == LongImageDetection::Auto))
         beginReading(source);
@@ -261,14 +276,33 @@ float App::readingBottom() const {
     return size.y;
 }
 
+bool App::borderlessScrollEligible(Point oriented) const {
+    return prefs_.readingScrollbar && !compareActive() && (inWebtoon() || hasLongAspect(oriented));
+}
+
 std::optional<ReadingScrollbar> App::readingScrollbar() const {
-    if (!reading() || !prefs_.readingScrollbar || !hasImage()) return {};
+    if (!hasImage()) return {};
+    if (borderless_ ? !borderlessScrollEligible(view_.orientedSize(imageSize())) : !reading() || !prefs_.readingScrollbar) return {};
     const auto size = canvasSize();
     const double limit = readingLimit();
-    if (limit <= 0 || size.x < dip(44)) return {};
+    if (limit <= (reading() ? 0.0 : .5) || size.x < dip(44)) return {};
     const float right = size.x - dip(11);
     Rect track{right - dip(18), static_cast<float>(readingControlsTop()), right, readingBottom() - dip(12)};
-    if (animationBar_) {
+    if (borderless_) {
+        // Keep the reading math and mouse capture in canvas coordinates even for the owned side window.
+        RECT frame{};
+        MONITORINFO monitor{sizeof(MONITORINFO)};
+        if (!GetWindowRect(window, &frame) ||
+            !GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &monitor)) return {};
+        const int gap = dip(3), width = dip(14);
+        POINT edge{frame.right + gap, frame.top};
+        if (edge.x + width > monitor.rcWork.right) edge.x = frame.left - gap - width;
+        if (edge.x < monitor.rcWork.left || !ScreenToClient(canvasWindow(), &edge)) return {};
+        track.left = static_cast<float>(edge.x);
+        track.right = track.left + width;
+        track.top = static_cast<float>(dip(8));
+        track.bottom = size.y - dip(8);
+    } else if (animationBar_) {
         const auto bar = animationBar_->canvasBounds();
         if (bar && bar->right >= track.left && bar->left <= track.right &&
             bar->bottom > track.top && bar->top < track.bottom) {
@@ -278,12 +312,12 @@ std::optional<ReadingScrollbar> App::readingScrollbar() const {
     }
     const float minimum = static_cast<float>(dip(30));
     if (track.height() <= minimum + dip(8)) return {};
-    const bool active = readingGrab_ || (edgePointer_ && track.contains(*edgePointer_) &&
+    const bool active = readingGrab_ || (borderless_ && scrollHover_) || (edgePointer_ && track.contains(*edgePointer_) &&
                                           !(dragging_ && isPhotoshopReading()));
     const float height = std::clamp(static_cast<float>(track.height() * size.y / (limit + size.y)),
                                     minimum, track.height() - 1);
     const float y = track.top + (track.height() - height) * static_cast<float>(readingOffset() / limit);
-    const float halfWidth = static_cast<float>(dip(active || highContrast_ || renderer_->transparent() ? 5 : 3));
+    const float halfWidth = static_cast<float>(dip(active || highContrast_ ? 5 : 3));
     const float center = (track.left + track.right) / 2;
     return ReadingScrollbar{track, {center - halfWidth, y, center + halfWidth, y + height}, active};
 }
@@ -356,7 +390,7 @@ bool App::dragReadingScrollbar(Point point) {
         const double target = std::clamp(fraction * limit, 0.0, limit);
         if (panHeld() && std::abs(target - readingOffset()) < .001) return true;
         setReadingOffset(target);
-        if (isPhotoshopReading()) panChanged();
+        if (!reading() || isPhotoshopReading()) panChanged();
         else viewportChanged();
     }
     return true;

@@ -36,8 +36,11 @@ void App::pointerOverToolbar() {
 void App::setToolHover(HWND button) {
     if (hovered_ == button) return;
     const HWND previous = std::exchange(hovered_, button);
-    if (previous) InvalidateRect(previous, nullptr, FALSE);
-    if (button) InvalidateRect(button, nullptr, FALSE);
+    for (const HWND tool : {previous, button}) {
+        if (!tool) continue;
+        if (presentedTitle_ && GetParent(tool) == presentedTitle_) invalidateBorderlessTitle();
+        else InvalidateRect(tool, nullptr, FALSE);
+    }
 }
 
 LRESULT CALLBACK App::toolProc(HWND button, UINT message, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR appPtr) {
@@ -63,11 +66,15 @@ LRESULT CALLBACK App::toolProc(HWND button, UINT message, WPARAM wp, LPARAM lp, 
         return result;
     }
     if (message == WM_ERASEBKGND) return 1;
+    const HWND parent = GetParent(button);
+    const bool titleButton = parent && (parent == self->bottomGrip_ || parent == self->insideTitle_ ||
+                                        parent == self->outsideTitle_);
     if (message == WM_PAINT) {
         PAINTSTRUCT paint{};
         const HDC dc = BeginPaint(button, &paint);
         if (self->isReadingButton(button)) self->invalidateReadingOverlay();
-        else if (!IsRectEmpty(&paint.rcPaint)) paintBuffered(dc, paint.rcPaint, [&](HDC target) { self->paintButton(button, target); });
+        else if (!titleButton && !IsRectEmpty(&paint.rcPaint))
+            paintBuffered(dc, paint.rcPaint, [&](HDC target) { self->paintButton(button, target); });
         EndPaint(button, &paint);
         return 0;
     }
@@ -82,7 +89,8 @@ LRESULT CALLBACK App::toolProc(HWND button, UINT message, WPARAM wp, LPARAM lp, 
             self->hideReadingTooltip(true);
     }
     if (message == WM_MOUSEMOVE) {
-        if (GetDlgCtrlID(button) == Exit) self->revealBorderlessTitle();
+        if (GetParent(button) == self->bottomGrip_) self->revealBorderlessTitle(true);
+        else if (GetDlgCtrlID(button) == Exit) self->revealBorderlessTitle();
         else if (GetParent(button) == self->bar_) {
             self->showOverlayToolbar();
             if (self->thumbnailStrip_) self->thumbnailStrip_->hover();
@@ -101,14 +109,16 @@ LRESULT CALLBACK App::toolProc(HWND button, UINT message, WPARAM wp, LPARAM lp, 
         message == WM_NCDESTROY || ((message == WM_SHOWWINDOW || message == WM_ENABLE) && !wp))) {
         self->setToolHover(nullptr);
     }
-    if (message == WM_MOUSEWHEEL && self->isReadingButton(button))
+    if (message == WM_MOUSEWHEEL && (self->isReadingButton(button) || GetParent(button) == self->bottomGrip_))
         return SendMessageW(self->window, message, wp, lp);
     const auto result = DefSubclassProc(button, message, wp, lp);
     if (message == WM_SETFOCUS || message == WM_KILLFOCUS || message == WM_UPDATEUISTATE || message == WM_ENABLE ||
-        ((GetParent(button) == self->window || self->isReadingButton(button)) &&
+        ((titleButton || parent == self->window || self->isReadingButton(button)) &&
          (message == BM_SETSTATE || message == WM_LBUTTONDOWN || message == WM_LBUTTONUP ||
-                                       message == WM_CAPTURECHANGED)))
-        InvalidateRect(button, nullptr, FALSE);
+                                       message == WM_CAPTURECHANGED))) {
+        if (titleButton) self->invalidateBorderlessTitle();
+        else InvalidateRect(button, nullptr, FALSE);
+    }
     return result;
 }
 
@@ -138,7 +148,7 @@ void App::onTimer(UINT_PTR id) {
         break;
     case detailTimer: requestDetail(); break;
     case viewMotionTimer:
-        if (Clock::now() >= viewMotionUntil_) finishViewMotion();
+        if (!frameZoom_ && Clock::now() >= viewMotionUntil_) finishViewMotion();
         break;
     case smokeTimer: checkSmoke(); break;
     case animationTimer: animateCanvas(); break;
@@ -203,6 +213,10 @@ LRESULT App::appMessage(UINT message, WPARAM wp, LPARAM lp) {
         if (updateBubble_.handle() && reinterpret_cast<HWND>(lp) == updateBubble_.handle())
             chooseUpdateBubble(static_cast<BubbleChoice>(wp));
         return 0;
+    case titlePaintReady:
+        titlePaintQueued_ = false;
+        if (presentedTitle_) updateBorderlessTitle(true);
+        return 0;
     case readingPaintReady:
         readingPaintQueued_ = false;
         if (readingExpanded_) presentReadingOverlay(readingActivePanel_, readingBodyAlpha_);
@@ -266,7 +280,66 @@ LRESULT App::appMessage(UINT message, WPARAM wp, LPARAM lp) {
             applySettings();
         }
         return 0;
+    case smokeTitlePointer:
+        // Private desktops cannot move the system cursor. Only replace its coordinates,
+        // leaving timing, hit testing and the actual layered windows to the viewer.
+        if (!smoke_.hold) return 0;
+        if (wp) smokeTitlePointer_ = POINT{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+        else smokeTitlePointer_.reset();
+        return 1;
     case smokeSnapshotCanvas: {
+        if (wp == 6 || wp == 7) {
+            // Private desktops cannot read the compositor. Arm a readback
+            // before sizing, then inspect the submitted frame without a paint.
+            if (!smoke_.hold || !liveResize_ || !renderer_) return 0;
+            if (wp == 7 && lp == 1) {
+                smokeResizeCapture_ = true;
+                return 1;
+            }
+            PixelBuffer snapshot;
+            const BYTE* data{};
+            int width{}, height{}, stride{};
+            if (wp == 6) {
+                RECT bounds{};
+                if (!roundedDragActive_ || !GetWindowRect(window, &bounds)) return 0;
+                width = bounds.right - bounds.left;
+                height = bounds.bottom - bounds.top;
+                if (width > roundedDragFrame_.width || height > roundedDragFrame_.height) return 0;
+                data = roundedDragFrame_.pixels;
+                stride = roundedDragFrame_.width;
+            } else {
+                if (!std::exchange(smokeResizeCapture_, false) || !sizingFrame_ || roundedDragActive_) return 0;
+                snapshot = renderer_->takeCanvasSnapshot();
+                if (snapshot.bgra.empty()) return 0;
+                data = snapshot.bgra.data();
+                stride = width = static_cast<int>(snapshot.width);
+                height = static_cast<int>(snapshot.height);
+            }
+            if (!data || width <= 0 || height <= 0 || width > 65535 || height > 65535) return 0;
+            auto path = smoke_.report;
+            path += wp == 6 ? L".resize.bgra" : L".canvas.bgra";
+            FILE* output{};
+            if (_wfopen_s(&output, path.c_str(), L"wb") != 0) return 0;
+            int y = 0;
+            for (; y < height; ++y) {
+                if (fwrite(data + static_cast<size_t>(y) * stride * 4, 4, width, output) != static_cast<size_t>(width))
+                    break;
+            }
+            return fclose(output) == 0 && y == height ? MAKELRESULT(width, height) : 0;
+        }
+        if (wp == 4 || wp == 5) {
+            // Inspect the last submitted bar, including edge coverage, without requesting a repaint.
+            if (!smoke_.hold || !presentedTitle_ || reinterpret_cast<HWND>(lp) != presentedTitle_ ||
+                !IsWindowVisible(presentedTitle_)) return 0;
+            if (wp == 4) return presentedTitleAlpha_;
+            auto path = smoke_.report;
+            path += L".title.bgra";
+            FILE* output{};
+            if (_wfopen_s(&output, path.c_str(), L"wb") != 0) return 0;
+            const auto bytes = static_cast<size_t>(titleSurface_.width) * titleSurface_.height * 4;
+            const auto written = fwrite(titleSurface_.pixels, 1, bytes, output);
+            return fclose(output) == 0 && written == bytes ? presentedTitleAlpha_ : 0;
+        }
         if (wp == 2) {
             // PrintWindow cannot capture the separate borderless toolbar on a private desktop.
             if (!smoke_.hold || !readingPopup_ || readingActivePanel_ != readingPopup_ ||
@@ -280,13 +353,19 @@ LRESULT App::appMessage(UINT message, WPARAM wp, LPARAM lp) {
             return fclose(output) == 0 && bytes > 0;
         }
         // Capture only this viewer's SDR render target, on demand and outside timed interactions.
-        if (!smoke_.hold || !renderer_ || !hasImage() || loading_ ||
-            pendingDetail_ || liveResize_ || dragging_ || wheelZoom_ ||
-            viewInMotion()) return 0;
-        renderer_->requestCanvasSnapshot();
-        invalidateCanvas();
-        UpdateWindow(canvasWindow());
-        const auto snapshot = renderer_->takeCanvasSnapshot();
+        if (!smoke_.hold || !renderer_ || !hasImage() || loading_) return 0;
+        PixelBuffer snapshot;
+        if (wp == 3) {
+            // Inspect the real layered DIB without scheduling a replacement frame.
+            try { snapshot = renderer_->layeredSnapshot(); }
+            catch (const std::bad_alloc&) { return 0; }
+        } else {
+            if (pendingDetail_ || liveResize_ || dragging_ || wheelZoom_ || viewInMotion()) return 0;
+            renderer_->requestCanvasSnapshot();
+            invalidateCanvas();
+            UpdateWindow(canvasWindow());
+            snapshot = renderer_->takeCanvasSnapshot();
+        }
         if (snapshot.bgra.empty()) return 0;
         auto name = smoke_.report;
         name += L".canvas.bgra";
@@ -314,7 +393,7 @@ LRESULT App::windowMessage(UINT message, WPARAM wp, LPARAM lp) {
     switch (message) {
     case WM_NCCALCSIZE: return calculateClientArea(wp, lp);
     case WM_NCPAINT:
-        if (borderless_) return 0;
+        if (borderless_ || submittingRoundedDrag_ || roundedDragActive_) return 0;
         if (usesCompactFrame() && captionHeight_) {
             paintWindowFrame();
             return 0;
@@ -343,6 +422,7 @@ LRESULT App::windowMessage(UINT message, WPARAM wp, LPARAM lp) {
     case WM_NCHITTEST: return nonClientHitTest(wp, lp);
     case WM_NCMOUSEMOVE: {
         if (borderless_ && (wp == HTTOP || wp == HTTOPLEFT || wp == HTTOPRIGHT)) revealBorderlessTitle();
+        if (borderless_ && (wp == HTBOTTOM || wp == HTBOTTOMLEFT || wp == HTBOTTOMRIGHT)) revealBorderlessTitle(true);
         if (captionHeight_) {
             setToolHover(captionButton(wp));
             if (hovered_) {
@@ -395,8 +475,27 @@ LRESULT App::windowMessage(UINT message, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_ENTERSIZEMOVE: beginResize(); return 0;
-    case WM_SIZING: case WM_MOVING:
+    case WM_SIZING:
+        if (sizeBorderlessFrame(wp, *reinterpret_cast<RECT*>(lp))) return TRUE;
+        // WM_ENTERSIZEMOVE also starts caption moves. Detach the strip only
+        // for sizing, before USER32 moves the canvas origin with a left/top edge.
+        if (liveResize_ && !borderless_ && !fullscreen_ && !sizingFrame_) {
+            sizingFrame_ = true;
+            setToolHover(nullptr);
+            layoutReadingHint();
+            // Switch presentation at the old bounds. Do not move a DComp
+            // surface that may still be queued at the old width.
+            RECT current{};
+            if (GetWindowRect(window, &current) && presentRoundedDrag(current)) {
+                GdiFlush();
+                DwmFlush();
+            }
+        }
         if (presentRoundedDrag(*reinterpret_cast<const RECT*>(lp))) return TRUE;
+        if (liveResize_ && !dragFallback_ && (sizingFrame_ || roundedDragActive_)) {
+            dragFallback_ = true;
+            restoreResizeFrame();
+        }
         break;
     case WM_EXITSIZEMOVE: endResize(); return 0;
     case WM_COMPACTING:
@@ -431,8 +530,8 @@ LRESULT App::windowMessage(UINT message, WPARAM wp, LPARAM lp) {
             info.ptMaxPosition = {work.left - monitor.rcMonitor.left, work.top - monitor.rcMonitor.top};
             info.ptMaxSize = {work.right - work.left, work.bottom - work.top};
         }
-        info.ptMinTrackSize.x = dip(490);
-        info.ptMinTrackSize.y = dip(290);
+        info.ptMinTrackSize.x = dip(borderless_ ? borderlessMinWidth : 490);
+        info.ptMinTrackSize.y = dip(borderless_ ? borderlessMinHeight : 290);
         info.ptMaxTrackSize.x = std::max(info.ptMaxTrackSize.x, smokeFrameSize_.cx);
         info.ptMaxTrackSize.y = std::max(info.ptMaxTrackSize.y, smokeFrameSize_.cy);
         return 0;
@@ -495,12 +594,18 @@ LRESULT App::windowMessage(UINT message, WPARAM wp, LPARAM lp) {
             setToolHover(PtInRect(&box, screen) ? pressedCaption_ : nullptr);
         } else setToolHover(nullptr);
         if (windowDragOffset_) {
-            POINT cursor{};
-            if (GetCursorPos(&cursor)) moveWindowDrag(cursor);
+            POINT cursor{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+            if (ClientToScreen(window, &cursor)) moveWindowDrag(cursor);
         }
         return 0;
     }
     case WM_LBUTTONUP:
+        if (windowDragOffset_) {
+            POINT cursor{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+            if (ClientToScreen(window, &cursor)) moveWindowDrag(cursor);
+            stopWindowDrag();
+            return 0;
+        }
         if (pressedCaption_) {
             POINT screen{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
             ClientToScreen(window, &screen);
@@ -522,11 +627,14 @@ LRESULT App::windowMessage(UINT message, WPARAM wp, LPARAM lp) {
             releaseCaptionButton(nullptr);
             hideOverlayToolbar();
             if (thumbnailStrip_) thumbnailStrip_->dismiss();
-            if (reinterpret_cast<HWND>(lp) != outsideTitle_ &&
-                !windowDragOffset_)
+            if (reinterpret_cast<HWND>(lp) != outsideTitle_ && reinterpret_cast<HWND>(lp) != bottomGrip_) {
+                stopWindowDrag();
                 hideBorderlessTitle();
+                setTitleTimer(0);
+            }
             updateEdgePointer(std::nullopt);
         } else {
+            if (borderless_) updateBorderlessTitle();
             updateDisplayProfile(true);
             if (prefs_.folderOrder.by == FolderSort::Explorer && canSortFolder() && !scanning_)
                 rescanFolderOrder();
@@ -598,6 +706,7 @@ LRESULT CALLBACK App::canvasProc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) 
     // Its own buffered paint already includes the canvas background.
     const auto needsBackdrop = [self] {
         return self->renderer_ && self->renderer_->composed() && !self->loading_ &&
+               !(self->borderless_ && self->hasImage() && self->presentedMs_ > 0) &&
                (!self->hasImage() || self->presentedMs_ > 0);
     };
     switch (message) {
@@ -609,8 +718,8 @@ LRESULT CALLBACK App::canvasProc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) 
             return HTTRANSPARENT;
         break;
     case WM_SIZE:
-        if (self->renderer_ && self->renderer_->composed())
-            RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ERASENOW);
+        if (needsBackdrop()) RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ERASENOW);
+        else InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
     case WM_ERASEBKGND:
         if (needsBackdrop()) {
@@ -688,8 +797,7 @@ LRESULT CALLBACK App::canvasProc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) 
         self->setToolHover(nullptr);
         if (!self->dragging_ && self->animationBar_) self->animationBar_->hover(point);
         if (!self->dragging_ && !self->seeking_ && self->thumbnailStrip_) self->thumbnailStrip_->hover();
-        if (point.y >= 0 && point.y < self->dip(borderlessTitleHoverDip) && !self->dragging_ && !self->windowDragOffset_)
-            self->revealBorderlessTitle();
+        self->hoverBorderless(point);
         if (!self->dragging_ && !self->seeking_ && !self->movingOverview_ &&
             point.y >= self->canvasSize().y - self->dip(ui::overlayReveal)) self->showOverlayToolbar();
         self->mouseMove(point);
@@ -708,7 +816,7 @@ LRESULT CALLBACK App::canvasProc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) 
     case WM_LBUTTONUP:
         if (self->visionCropStart_) { self->finishVisionCrop(point); return 0; }
         if (self->visionSelecting_) { self->visionSelecting_ = false; ReleaseCapture(); return 0; }
-        if (self->readingGrab_ && self->isPhotoshopReading()) self->dragReadingScrollbar(point);
+        if (self->readingGrab_ && (!self->reading() || self->isPhotoshopReading())) self->dragReadingScrollbar(point);
         if (!self->releaseReadingScrollbar() && !self->releaseEdge(point)) {
             // The last move can be coalesced or still queued when the button is released.
             if (self->dragging_ && !self->seeking_ && (!self->reading() || self->isPhotoshopReading()))
@@ -768,7 +876,9 @@ LRESULT CALLBACK App::canvasProc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) 
             if (!self->readingLocked_) self->command(LongImageReading);
         }
         else if (self->hasImage() || self->firstFramePixels_)
-            self->setMode(self->view_.mode == ZoomMode::Fit ? ZoomMode::Actual : ZoomMode::Fit);
+            self->setMode(self->borderless_ && !self->frameLocked_ ?
+                (self->view_.scale(self->canvasSize(), self->imageSize()) == 1.f ? ZoomMode::Fit : ZoomMode::Actual) :
+                (self->view_.mode == ZoomMode::Fit ? ZoomMode::Actual : ZoomMode::Fit));
         else self->choose();
         return 0;
     case WM_XBUTTONUP: self->navigate(GET_XBUTTON_WPARAM(wp) == XBUTTON1 ? -1 : 1); return TRUE;
@@ -837,6 +947,49 @@ LRESULT CALLBACK App::toolbarProc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp)
     return DefWindowProcW(hwnd, message, wp, lp);
 }
 
+LRESULT CALLBACK App::borderlessScrollProc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
+    auto* self = windowApp(hwnd, message, lp);
+    if (!self) return DefWindowProcW(hwnd, message, wp, lp);
+    switch (message) {
+    case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
+    case WM_ERASEBKGND: return 1;
+    case WM_PAINT: {
+        PAINTSTRUCT paint{};
+        HDC dc = BeginPaint(hwnd, &paint);
+        RECT area{};
+        GetClientRect(hwnd, &area);
+        paintBuffered(dc, area, [&](HDC buffer) {
+            fill(buffer, area, self->colors_.chrome);
+            const auto color = self->highContrast_ || self->scrollHover_ || self->readingGrab_ ?
+                self->colors_.text : self->colors_.subtle;
+            roundChrome(buffer, self->scrollThumb_, self->dip(8), color, color);
+        });
+        EndPaint(hwnd, &paint);
+        return 0;
+    }
+    case WM_LBUTTONDBLCLK: case WM_LBUTTONDOWN: {
+        POINT p{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+        MapWindowPoints(hwnd, self->canvasWindow(), &p, 1);
+        self->pressReadingScrollbar({static_cast<float>(p.x), static_cast<float>(p.y)});
+        self->updateBorderlessScroll();
+        return 0;
+    }
+    case WM_MOUSEMOVE:
+        if (!std::exchange(self->scrollHover_, true)) {
+            TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, hwnd, 0};
+            TrackMouseEvent(&track);
+            self->updateBorderlessScroll();
+        }
+        return 0;
+    case WM_MOUSELEAVE:
+        self->scrollHover_ = false;
+        self->updateBorderlessScroll();
+        return 0;
+    case WM_MOUSEWHEEL: return SendMessageW(self->window, message, wp, lp);
+    }
+    return DefWindowProcW(hwnd, message, wp, lp);
+}
+
 LRESULT CALLBACK App::borderlessTitleProc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
     auto* self = windowApp(hwnd, message, lp);
     if (!self) return DefWindowProcW(hwnd, message, wp, lp);
@@ -846,40 +999,60 @@ LRESULT CALLBACK App::borderlessTitleProc(HWND hwnd, UINT message, WPARAM wp, LP
             return HTTRANSPARENT;
         break;
     case WM_MOUSEACTIVATE:
-        if (hwnd == self->outsideTitle_) return MA_NOACTIVATE;
+        if (hwnd == self->outsideTitle_ || hwnd == self->bottomGrip_) return MA_NOACTIVATE;
         break;
     case WM_SIZE:
-        if (const HWND close = GetDlgItem(hwnd, Exit)) {
+        if (hwnd == self->bottomGrip_) {
+            const int side = std::min<int>(HIWORD(lp), LOWORD(lp) / 4);
+            MoveWindow(GetDlgItem(hwnd, RotateLeft), 0, 0, side, side, FALSE);
+            MoveWindow(GetDlgItem(hwnd, RotateRight), side, 0, side, side, FALSE);
+            MoveWindow(GetDlgItem(hwnd, frameLockButton), LOWORD(lp) - 2 * side, 0, side, side, FALSE);
+            MoveWindow(GetDlgItem(hwnd, frameExitButton), LOWORD(lp) - side, 0, side, side, FALSE);
+        } else if (const HWND close = GetDlgItem(hwnd, Exit)) {
             const int width = std::min<int>(LOWORD(lp), self->dip(44));
-            MoveWindow(close, LOWORD(lp) - width, 0, width, HIWORD(lp), TRUE);
+            MoveWindow(close, LOWORD(lp) - width, 0, width, HIWORD(lp), FALSE);
         }
         return 0;
     case WM_SHOWWINDOW:
         if (!wp && self->hovered_ && GetParent(self->hovered_) == hwnd) self->setToolHover(nullptr);
         break;
     case WM_COMMAND:
+        if (hwnd == self->bottomGrip_ && HIWORD(wp) == BN_CLICKED &&
+            reinterpret_cast<HWND>(lp) == GetDlgItem(hwnd, LOWORD(wp))) {
+            if (LOWORD(wp) == RotateLeft || LOWORD(wp) == RotateRight) {
+                self->command(static_cast<Command>(LOWORD(wp)));
+                SetFocus(self->canvasWindow());
+                self->revealBorderlessTitle(true);
+            }
+            if (LOWORD(wp) == frameLockButton) self->toggleFrameLock();
+            if (LOWORD(wp) == frameExitButton) self->toggleBorderless();
+            return 0;
+        }
         if (LOWORD(wp) == Exit && HIWORD(wp) == BN_CLICKED && reinterpret_cast<HWND>(lp) == GetDlgItem(hwnd, Exit)) {
             PostMessageW(self->window, WM_CLOSE, 0, 0);
             return 0;
         }
         break;
     case WM_DRAWITEM:
-        if (wp == Exit) {
-            const auto& item = *reinterpret_cast<const DRAWITEMSTRUCT*>(lp);
-            paintBuffered(item.hDC, item.rcItem, [&](HDC target) { self->paintButton(item.hwndItem, target); });
+        if (wp == Exit || hwnd == self->bottomGrip_) {
+            self->invalidateBorderlessTitle();
             return TRUE;
         }
         break;
     case WM_ERASEBKGND: return 1;
     case WM_PAINT: {
         PAINTSTRUCT paint{};
-        HDC dc = BeginPaint(hwnd, &paint);
-        self->paintBorderlessTitle(hwnd, dc);
+        BeginPaint(hwnd, &paint);
         EndPaint(hwnd, &paint);
         return 0;
     }
-    case WM_PRINTCLIENT: self->paintBorderlessTitle(hwnd, reinterpret_cast<HDC>(wp)); return 0;
-    case WM_MOUSEMOVE: self->revealBorderlessTitle(); return 0;
+    case WM_PRINTCLIENT:
+        if (wp && self->presentedTitle_ == hwnd) {
+            const auto& surface = self->titleSurface_;
+            BitBlt(reinterpret_cast<HDC>(wp), 0, 0, surface.width, surface.height, surface.dc, 0, 0, SRCCOPY);
+        }
+        return 0;
+    case WM_MOUSEMOVE: self->revealBorderlessTitle(hwnd == self->bottomGrip_); return 0;
     case WM_LBUTTONDOWN: {
         POINT point{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
         ClientToScreen(hwnd, &point);

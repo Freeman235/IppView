@@ -1,5 +1,6 @@
 #pragma once
 #include "app_jobs.h"
+#include "viewer_cpu.h"
 #include "launch.h"
 #include "animation.h"
 #include "animation_bar.h"
@@ -67,14 +68,22 @@ inline constexpr UINT liveClipReady = WM_APP + 31;
 inline constexpr UINT liveClipClosed = WM_APP + 32;
 inline constexpr UINT smokeSetEmbeddedIcc = WM_APP + 33;
 inline constexpr UINT smokeSnapshotCanvas = WM_APP + 34;
+inline constexpr UINT titlePaintReady = WM_APP + 36;
+inline constexpr UINT smokeTitlePointer = WM_APP + 37;
+
+inline bool hasLongAspect(Point size) { return size.x > 0 && size.y >= size.x * 2.5f; }
 
 inline constexpr int borderlessTitleHoverDip = 26;
+inline constexpr int borderlessTitleHeightDip = 32;
+inline constexpr int borderlessMinWidth = 248, borderlessMinHeight = 132;
+inline constexpr int frameLockButton = 3101, frameExitButton = 3102;
 inline constexpr std::uintmax_t MiB = 1024 * 1024;
 inline constexpr auto archivePreviewLimit = 8 * MiB;
 inline constexpr wchar_t mainClass[] = L"IppView.Viewer";
 inline constexpr wchar_t canvasClass[] = L"IppView.Canvas";
 inline constexpr wchar_t firstFrameClass[] = L"IppView.FirstFrame";
 inline constexpr wchar_t toolbarClass[] = L"IppView.Toolbar";
+inline constexpr wchar_t borderlessScrollClass[] = L"IppView.BorderlessScroll";
 inline constexpr wchar_t borderlessTitleClass[] = L"IppView.BorderlessTitle";
 inline constexpr wchar_t appName[] = L"IppView";
 inline constexpr wchar_t viewerTitle[] = L"IppView 图片查看器";
@@ -173,7 +182,7 @@ public:
     App(GraphicsPreference graphics, bool jpegQuarterPreview, bool archivePreRender)
         : graphicsPreference_(graphics), jpegQuarterPreview_(jpegQuarterPreview), archivePreRender_(archivePreRender) {}
     int runMessageLoop();
-    void prepareStartup(bool startupImage, bool diagnostics);
+    void prepareStartup(bool startupImage, bool diagnostics, ViewerCpuBudget budget);
     bool init(HINSTANCE instance, bool diagnostics);
     void open(fs::path file, OpenOptions options = {});
     void drop(Paths paths);
@@ -187,6 +196,7 @@ public:
     static LRESULT CALLBACK canvasProc(HWND window, UINT message, WPARAM wp, LPARAM lp);
     static LRESULT CALLBACK firstFrameProc(HWND window, UINT message, WPARAM wp, LPARAM lp);
     static LRESULT CALLBACK toolbarProc(HWND window, UINT message, WPARAM wp, LPARAM lp);
+    static LRESULT CALLBACK borderlessScrollProc(HWND window, UINT message, WPARAM wp, LPARAM lp);
     static LRESULT CALLBACK borderlessTitleProc(HWND window, UINT message, WPARAM wp, LPARAM lp);
 
 private:
@@ -212,7 +222,7 @@ private:
     void layout(bool resizeWindow = false);
     void paintCanvas(HDC dc);
     CanvasMotion canvasMotion() const;
-    bool drawCanvas();
+    bool drawCanvas(std::optional<POINT> layeredOrigin = {}, ResizeCanvas output = {});
     void framePresented(float opacity);
     void paintCanvasFallback(HDC dc, RECT rect);
     void paintChrome(HDC dc, std::optional<RECT> proposed = {});
@@ -290,7 +300,7 @@ private:
     HWND resizeFocus_{};
     int captionHeight_{}, captionPinLeft_{};
     int galleryCaptionRight_{};
-    HWND outsideTitle_{}, insideTitle_{}, readingPanel_{}, readingPopup_{}, readingTooltip_{}, readingReminder_{}, readingActivePanel_{};
+    HWND outsideTitle_{}, insideTitle_{}, bottomGrip_{}, readingPanel_{}, readingPopup_{}, readingTooltip_{}, readingReminder_{}, readingActivePanel_{};
     struct ReadingButtons {
         HWND width{}, lock{}, borderless{}, exit{};
     } readingButtons_;
@@ -324,17 +334,27 @@ private:
     COLORREF canvasInk_{}, canvasHint_{};
     bool highContrast_{};
     bool darkMode_{};
+    ViewerCpuBudget cpuBudget_;
     bool limitedCpu_{};
     bool registeredDropTarget_{};
     bool loading_{}, scanning_{};
     bool holdBrowseFrame_{};
     bool selectingFolder_{};
     bool folderScanDeferred_{};
+    bool browseAhead_{};
     bool fullscreen_{}, borderless_{}, dragging_{}, seeking_{}, externalOverview_{}, movingOverview_{}, overviewMoved_{};
-    bool liveResize_{};
+    bool liveResize_{}, sizingFrame_{};
     std::optional<std::pair<Point, View>> resizeZoomStart_;
-    bool titleRevealed_{};
-    BYTE titleOpacity_{}, titleFadeFrom_{};
+    bool titleRevealed_{}, revealBottom_{}, frameLocked_{};
+    Point borderlessFit_{};
+    bool resizingToPicture_{};
+    BYTE titleOpacity_{}, titleFadeFrom_{}, presentedTitleAlpha_{};
+    HWND presentedTitle_{};
+    bool presentedTitleAbove_{};
+    UINT titleTimerPeriod_{};
+    std::optional<POINT> smokeTitlePointer_;
+    DibSurface titleSurface_;
+    bool titlePaintQueued_{};
     ULONGLONG lastTitleHover_{}, titleFadeAt_{};
     std::optional<POINT> windowDragOffset_;
     POINT windowDragStart_{};
@@ -376,6 +396,9 @@ private:
     std::optional<float> webtoonWidth_;
     std::wstring webtoonTitle_;
     bool skipAutoReading_{}, openingDefaultWebtoon_{};
+    HWND borderlessScroll_{};
+    RECT scrollThumb_{};
+    bool scrollHover_{};
     std::optional<float> readingGrab_;
     ULONGLONG lastReadingTick_{};
     bool carryReading_{}, readingCheckPending_{}, readingHint_{}, readingLocked_{};
@@ -436,6 +459,16 @@ private:
         Clock::time_point start, next;
     };
     std::optional<WheelZoom> wheelZoom_;
+    // A borderless wheel gesture moves the window as well as the picture.
+    // Keep its target separate from the transform of the last sized frame.
+    struct FrameZoom {
+        float from, target;
+        Point screen, pixel;
+        Clock::time_point start, next;
+        Clock::duration interval;
+    };
+    std::optional<FrameZoom> frameZoom_;
+    void advanceFrameZoom(Clock::time_point now);
     bool wheelFramePending_{};
     WinHandle frameTimer_;
     void ensureFrameTimer();
@@ -462,6 +495,7 @@ private:
     std::optional<unsigned> animationSeekTarget_;
     size_t decodedBytes_{};
     std::optional<PendingDetail> pendingDetail_;
+    std::shared_ptr<JpegDetailCache> jpegDetail_;
     std::optional<DetailRegion> activeDetail_;
     std::optional<ImageRegion> lastDetailView_;
     ImageRegion readingBand_{};
@@ -484,6 +518,7 @@ private:
     std::optional<unsigned> pressedEdge_;
     std::array<float, 2> edgeOpacity_{}, edgeTarget_{};
     SmokeOptions smoke_;
+    bool smokeResizeCapture_{};
     FILE* smokeDetailEvents_{};
     std::uint64_t smokeFrameCount_{};
     std::uint64_t smokeJpegDetailRequests_{};
@@ -743,17 +778,25 @@ private:
     void setMode(ZoomMode mode);
     void toggleFullscreen();
     void toggleBorderless();
+    bool fitBorderlessFrame(float requestedScale = 0, std::optional<Point> anchor = {});
+    Rect borderlessPicture() const;
+    bool sizeBorderlessFrame(WPARAM edge, RECT& frame) const;
+    void hoverBorderless(Point point);
+    void toggleFrameLock();
     void saveWindowState();
     void restoreWindow();
     void updateFrameCorners();
-    bool usesCompactFrame() const { return usesLegacyWindowChrome() && !highContrast_ && !fullscreen_ && !borderless_; }
-    bool paintsResizeChrome() const { return liveResize_ && usesCompactFrame(); }
+    bool usesCompactFrame() const { return !highContrast_ && !fullscreen_ && !borderless_; }
+    bool paintsResizeChrome() const { return liveResize_ && (roundedDragCanvasSize_ || roundedDragActive_); }
     void layoutResizeChrome();
     void layoutCaption(int proposedWidth = 0);
     void paintCaption(HDC dc, int proposedWidth = 0);
     bool presentRoundedDrag(const RECT& bounds);
     ChromeSurface roundedDragFrame_;
-    PixelBuffer roundedDragCanvas_;
+    void restoreResizeFrame();
+    void scaleWithWindow(Point before, Point after);
+    bool dragFallback_{};
+    std::optional<Point> roundedDragCanvasSize_;
     bool roundedDragActive_{}, submittingRoundedDrag_{}, dragToolbarVisible_{};
     std::array<ChromeControlPlacement, 3> canvasActions(RECT area) const;
     void layoutCanvasActions();
@@ -765,14 +808,21 @@ private:
     int resizeBorder() const;
     HWND captionButton(WPARAM hit) const;
     void releaseCaptionButton(const POINT* screen);
-    void updateBorderlessTitle();
+    void updateBorderlessTitle(bool repaint = false);
+    void invalidateBorderlessTitle();
+    bool presentBorderlessTitle(HWND title, BYTE alpha, bool repaint, bool above);
+    struct TitleLayout { RECT bounds; bool above; };
+    TitleLayout borderlessTitleLayout(POINT origin, bool bottom) const;
+    bool setTitleTimer(UINT period);
+    bool overOutsideTitle(POINT cursor) const;
+    void updateBorderlessScroll();
+    bool borderlessScrollEligible(Point oriented) const;
     void syncBorderlessText();
-    void revealBorderlessTitle();
+    void revealBorderlessTitle(bool bottom = false);
     void hideBorderlessTitle();
     void tickBorderlessTitle();
     void setTitleTarget(bool visible, ULONGLONG now);
     void paintBorderlessTitle(HWND title, HDC dc);
-    COLORREF titleBackground(HWND title) const;
     LRESULT borderlessResizeHit(POINT screen) const;
     void startWindowDrag(POINT screen);
     void moveWindowDrag(POINT screen);
@@ -792,7 +842,7 @@ private:
     void onSize(WPARAM sizeType);
     void onTimer(UINT_PTR id);
     void shutdown();
-    void refresh(UINT detailDelay = 0);
+    void refresh(UINT detailDelay = 0, bool repaintButtons = true);
     void viewportChanged();
     void resetImageView();
     void cancelPreload();

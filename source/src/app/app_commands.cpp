@@ -52,6 +52,7 @@ bool App::checked(Command id) const {
     case Actual: return inWebtoon() ? webtoon_->width() == activeWebtoonPageWidth() : mode == ZoomMode::Actual;
     case FitWidth: return !inWebtoon() && mode == ZoomMode::Width;
     case LongImageReading: case WebtoonReading: return readingChecked(id, reading(), inWebtoon());
+    case ToggleDefaultWebtoon: return prefs_.defaultWebtoon;
     case ReadingLock: return readingLocked_;
     case RememberReading: return prefs_.rememberReading;
     case ArchiveEncodingAuto: return archiveCodePage_ == 0;
@@ -104,7 +105,9 @@ void App::menu(POINT point, bool quick) {
     const MenuGroups groups{quick, prefs_.menuCopy, prefs_.menuFiles, prefs_.menuOutput, prefs_.menuTransforms};
     const bool picture = hasImage(), file = hasSourceFile() && !inWebtoon();
     if (prefs_.menuOpen) item(menu, Open, tr(L"打开图片…"));
-    if (prefs_.menuWebtoonReading && !groups.showTransforms())
+    if (quick && prefs_.menuWebtoonReading)
+        item(menu, ToggleDefaultWebtoon, tr(L"条漫连续阅读"));
+    else if (prefs_.menuWebtoonReading && !groups.showTransforms())
         item(menu, WebtoonReading, tr(L"条漫连续阅读"), inWebtoon() || canStartWebtoon());
     if (prefs_.menuPaste) item(menu, PastePicture, tr(L"从剪贴板打开"));
     if (prefs_.menuImageInfo) item(menu, ImageInfo, tr(L"图片信息"), picture || !error_.empty());
@@ -385,6 +388,17 @@ void App::command(Command id) {
     case ForgetImage: case ForgetChapter: case ClearReadingProgress:
         clearProgress(id);
         break;
+    case ToggleDefaultWebtoon:
+        // The caption menu controls future opens too. Esc and the context menu only affect this chapter.
+        prefs_.defaultWebtoon = !prefs_.defaultWebtoon;
+        if (!applySettings()) warn(L"未能保存设置，请检查写入权限。");
+        if (!prefs_.defaultWebtoon) {
+            if (inWebtoon()) leaveWebtoon(true);
+        } else if (!inWebtoon() && !picks_.filtered && (scanning_ || collectionSize() > 1) && canStartWebtoon()) {
+            if (compare_.bitmap) endCompare();
+            beginWebtoon(true);
+        }
+        break;
     case WebtoonReading:
         if (inWebtoon()) leaveWebtoon(true);
         else if (canStartWebtoon()) beginWebtoon();
@@ -426,7 +440,9 @@ void App::command(Command id) {
     case RotateRight:
         if (pictureSource().canTransform(readingLocked_)) {
             stopReadingScroll();
+            const float scale = view_.scale(size, imageSize());
             view_.rotate(size, imageSize(), id == RotateRight ? 1 : -1);
+            if (borderless_) fitBorderlessFrame(scale);
             refresh();
         }
         break;

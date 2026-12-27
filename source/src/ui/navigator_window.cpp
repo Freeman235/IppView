@@ -115,7 +115,12 @@ void NavigatorWindow::setThumbnail(const PixelBuffer& source) {
     display_ = {};
 }
 
-void NavigatorWindow::prepareThumbnail() {
+bool NavigatorWindow::prepareThumbnail(OverviewStyle style, const View& view) {
+    const bool changed = display_.bgra.empty() || view.turns != orientation_.turns ||
+        view.flipX != orientation_.flipX || view.flipY != orientation_.flipY || style.background != style_.background;
+    style_ = style;
+    orientation_ = view;
+    if (!changed) return false;
     display_ = orientPixels(thumbnail_, orientation_);
     const unsigned background[]{GetBValue(style_.background), GetGValue(style_.background), GetRValue(style_.background)};
     for (size_t offset = 0; offset < display_.bgra.size(); offset += 4) {
@@ -125,19 +130,16 @@ void NavigatorWindow::prepareThumbnail() {
         }
         dst[3] = 255;
     }
+    return true;
 }
 
 bool NavigatorWindow::show(const NavigatorPlacement& placement, const Overview& geometry, OverviewStyle style,
                            const View& view) {
     if (!window_ && !create()) return false;
-    const bool thumbnailChanged = display_.bgra.empty() || view.turns != orientation_.turns ||
-        view.flipX != orientation_.flipX || view.flipY != orientation_.flipY || style.background != style_.background;
-    const bool paintChanged = thumbnailChanged || geometry != geometry_ || style != style_;
+    const bool styleChanged = style != style_;
+    const bool paintChanged = prepareThumbnail(style, view) || geometry != geometry_ || styleChanged;
     geometry_ = geometry;
-    style_ = style;
-    orientation_ = view;
     dockArea_ = placement.dockArea;
-    if (thumbnailChanged) prepareThumbnail();
 
     RECT current{};
     GetWindowRect(window_, &current);
@@ -189,22 +191,30 @@ void NavigatorWindow::paint(HDC dc, const RECT& client) {
     const auto border = CreateSolidBrush(style_.border);
     FrameRect(dc, &client, border);
     DeleteObject(border);
-    if (display_.bgra.empty()) return;
+    paintThumbnail(dc, geometry_, windowDpi(window_), style_.indicator, display_);
+}
 
-    const auto thumb = pixels(geometry_.thumbnail);
+void NavigatorWindow::paintThumbnail(HDC dc, const Overview& geometry, UINT dpi, COLORREF indicator,
+                                     const PixelBuffer& source) {
+    if (source.bgra.empty()) return;
+
+    const auto thumb = pixels(geometry.thumbnail);
     BITMAPINFO info{};
     info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    info.bmiHeader.biWidth = display_.width;
-    info.bmiHeader.biHeight = -static_cast<LONG>(display_.height);
+    info.bmiHeader.biWidth = source.width;
+    info.bmiHeader.biHeight = -static_cast<LONG>(source.height);
     info.bmiHeader.biPlanes = 1;
     info.bmiHeader.biBitCount = 32;
     SetStretchBltMode(dc, HALFTONE);
     StretchDIBits(dc, thumb.left, thumb.top, thumb.right - thumb.left, thumb.bottom - thumb.top,
-                  0, 0, display_.width, display_.height, display_.bgra.data(), &info, DIB_RGB_COLORS, SRCCOPY);
+                  0, 0, source.width, source.height, source.bgra.data(), &info, DIB_RGB_COLORS, SRCCOPY);
 
-    const int dpi = windowDpi(window_);
-    const auto accent = CreateSolidBrush(style_.indicator);
-    auto visible = pixels(geometry_.visible);
+    paintNavigatorMarks(dc, geometry, indicator, dpi);
+}
+
+void paintNavigatorMarks(HDC dc, const Overview& geometry, COLORREF indicator, int dpi) {
+    const auto accent = CreateSolidBrush(indicator);
+    auto visible = pixels(geometry.visible);
     visible.right = std::max(visible.right, visible.left + 1);
     visible.bottom = std::max(visible.bottom, visible.top + 1);
     FrameRect(dc, &visible, accent);
@@ -212,7 +222,8 @@ void NavigatorWindow::paint(HDC dc, const RECT& client) {
         InflateRect(&visible, -1, -1);
         FrameRect(dc, &visible, accent);
     }
-    const LONG x = client.right / 2, y = std::lround(geometry_.handle.bottom / 2);
+    const LONG x = std::lround((geometry.handle.left + geometry.handle.right) / 2);
+    const LONG y = std::lround((geometry.handle.top + geometry.handle.bottom) / 2);
     const int size = std::max(2, MulDiv(2, dpi, 96));
     for (int i : {-1, 0, 1}) {
         const LONG start = x + i * MulDiv(5, dpi, 96) - size / 2;

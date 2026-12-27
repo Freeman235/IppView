@@ -85,7 +85,7 @@ private:
     std::list<Entry> entries_;
     std::optional<size_t> pressed_;
     std::optional<int> scrollGrab_;
-    size_t selected_{};
+    size_t selected_{}, arrangedCount_{};
     int viewport_{};
     double scroll_{};
     float dpi_{1};
@@ -109,7 +109,8 @@ private:
     std::optional<Scrollbar> scrollbar() const;
     std::optional<Scrollbar> scrollbar(const RECT& client, int viewport, double scroll) const;
     void dragScrollbar(int x);
-    void arrange(bool revealSelected = false);
+    void arrange(bool revealSelected = false, std::optional<size_t> previousSelection = {});
+    void invalidateTile(size_t index);
     void wheel(int delta);
     void cancel();
     void cancelRefresh();
@@ -121,8 +122,8 @@ private:
                                 std::optional<FileRevision> expected = {});
     Entry* find(size_t index);
     bool remember(size_t index, const PixelBuffer& pixels, std::optional<FileRevision> revision = {});
-    void paint(HDC dc, const RECT& client, int viewport, double scroll);
-    void paintWindow(HDC dc);
+    void paint(HDC dc, const RECT& client, int viewport, double scroll, HDC clip);
+    void paintWindow(HDC dc, HDC clip);
     static LRESULT CALLBACK procedure(HWND, UINT, WPARAM, LPARAM);
 };
 

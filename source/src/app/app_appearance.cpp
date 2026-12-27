@@ -131,12 +131,16 @@ void App::updateTheme() {
     for (auto button : galleryButtons_) if (button) InvalidateRect(button, nullptr, FALSE);
     for (const auto button : captionButtons_) if (button) InvalidateRect(button, nullptr, FALSE);
     updateFrameCorners();
-    setChromeWindowCorners(outsideTitle_, true, CornerTarget::BorderlessTitle);
-    setChromeWindowCorners(insideTitle_, true, CornerTarget::BorderlessTitle);
+    // The two drag bars use per-pixel alpha. A binary HWND region would clip off the antialiased edge.
+    setChromeWindowCorners(outsideTitle_, false, CornerTarget::BorderlessTitle);
+    setChromeWindowCorners(insideTitle_, false, CornerTarget::BorderlessTitle);
+    setChromeWindowCorners(bottomGrip_, false, CornerTarget::ReadingTools);
+    setChromeWindowCorners(borderlessScroll_, true, CornerTarget::ReadingTools);
+    SetLayeredWindowAttributes(borderlessScroll_, 0, highContrast_ ? 255 : 218, LWA_ALPHA);
+    InvalidateRect(borderlessScroll_, nullptr, FALSE);
     setChromeWindowCorners(tooltips_, true, CornerTarget::Tooltips);
     if (navigator_) navigator_->refreshCorners();
-    for (HWND title : {outsideTitle_, insideTitle_})
-        RedrawWindow(title, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
+    updateBorderlessTitle(true);
     if (settings_) settings_->update(darkMode_, highContrast_);
     if (updateBubble_.handle()) layoutUpdateBubble();
     placeOcrPane();
@@ -277,6 +281,10 @@ bool App::applySettings() {
         layoutCaption();
         for (HWND parent : {outsideTitle_, insideTitle_})
             SetWindowTextW(GetDlgItem(parent, Exit), tr(L"关闭窗口"));
+        SetWindowTextW(GetDlgItem(bottomGrip_, RotateLeft), tr(L"向左旋转"));
+        SetWindowTextW(GetDlgItem(bottomGrip_, RotateRight), tr(L"向右旋转"));
+        SetWindowTextW(GetDlgItem(bottomGrip_, frameLockButton), tr(frameLocked_ ? L"解锁" : L"锁定"));
+        SetWindowTextW(GetDlgItem(bottomGrip_, frameExitButton), tr(L"退出无边框模式"));
         if (animationBar_) animationBar_->refreshLanguage();
         if (thumbnailStrip_) thumbnailStrip_->refreshLanguage();
         if (navigator_) navigator_->refreshLanguage();
@@ -321,13 +329,15 @@ bool App::applySettings() {
         dismissReadingHint();
         if (hasImage() && prefs_.longImageDetection != LongImageDetection::Off) {
             const auto size = view_.orientedSize(imageSize());
-            readingHint_ = size.x > 0 && size.y >= size.x * 2.5f;
+            readingHint_ = hasLongAspect(size);
             layoutReadingHint();
         }
     }
     if (previous.readingReminder != prefs_.readingReminder && !prefs_.readingReminder) hideReadingReminder();
+    if (!prefs_.showBorderlessBottomBar && revealBottom_) hideBorderlessTitle();
     if (previous.readingScrollbar != prefs_.readingScrollbar) {
         releaseReadingScrollbar();
+        updateBorderlessScroll();
         refresh();
     }
     if (previous.sequentialBrowse != prefs_.sequentialBrowse) cancelQueuedBrowse();
@@ -345,6 +355,7 @@ bool App::applySettings() {
     const bool exifChanged = previous.autoExif != prefs_.autoExif;
     const bool embeddedChanged = previous.embeddedIcc != prefs_.embeddedIcc;
     const bool cacheChanged = previous.cache != prefs_.cache;
+    if (cacheChanged) jpegDetail_.reset();
     const bool diskSettingsChanged = previous.diskCacheFolder != prefs_.diskCacheFolder ||
                                      previous.diskCacheCapacityMiB != prefs_.diskCacheCapacityMiB;
     const bool rawChanged = previous.rawFull != prefs_.rawFull;

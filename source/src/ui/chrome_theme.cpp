@@ -756,6 +756,10 @@ void initializeWindowChrome(HWND mainWindow, bool forceLegacy) {
     legacyChrome = forceLegacy || windows10BaselineForced() ||
         FAILED(DwmSetWindowAttribute(mainWindow, DWMWA_WINDOW_CORNER_PREFERENCE,
                                      &chromeWindowCorner, sizeof(chromeWindowCorner)));
+    // The viewer paints its own title. Keep the system menu and sizing
+    // styles, but never toggle a second caption during a resize handoff.
+    const auto style = GetWindowLongPtrW(mainWindow, GWL_STYLE);
+    SetWindowLongPtrW(mainWindow, GWL_STYLE, style & ~static_cast<LONG_PTR>(WS_CAPTION));
     // Applying a window region to a system dialog can force a classic caption.
     // Only DWM may round native frames. Custom captions apply their own region below.
     if (!legacyChrome) {
@@ -765,9 +769,6 @@ void initializeWindowChrome(HWND mainWindow, bool forceLegacy) {
     }
     static const auto strokeHook = SetWindowsHookExW(WH_CALLWNDPROCRET, paintCornerStroke, nullptr, GetCurrentThreadId());
     (void)strokeHook;
-    // Keep sizing and system commands, while reserving caption painting for the viewer.
-    const auto style = GetWindowLongPtrW(mainWindow, GWL_STYLE);
-    SetWindowLongPtrW(mainWindow, GWL_STYLE, style & ~static_cast<LONG_PTR>(WS_CAPTION));
 }
 
 bool usesLegacyWindowChrome() {
@@ -920,7 +921,7 @@ bool presentChromeResize(HWND window, HDC buffer, SIZE extent) {
     return presented;
 }
 
-void prepareLayeredFrame(BYTE* pixels, int stride, SIZE size, int diameter, COLORREF outline) {
+void prepareLayeredFrame(BYTE* pixels, int stride, SIZE size, int diameter, COLORREF outline, FrameCorners corners) {
     const int corner = (diameter + 1) / 2;
     GdiFlush();
     auto* bgra = reinterpret_cast<std::uint32_t*>(pixels);
@@ -932,9 +933,10 @@ void prepareLayeredFrame(BYTE* pixels, int stride, SIZE size, int diameter, COLO
         for (int x = 0; x < corner; ++x) {
             const auto [outer, stroke] = cornerCoverage(x, y, diameter);
             for (const auto row : {static_cast<LONG>(y), size.cy - y - 1}) {
+                if (row != y && corners == FrameCorners::TopOnly) break;
                 for (const auto col : {static_cast<LONG>(x), size.cx - x - 1}) {
                     auto& pixel = bgra[static_cast<size_t>(row) * stride + col];
-                    pixel = cornerPixel({outer, stroke}, outline,
+                    pixel = cornerPixel({outer, outline == CLR_INVALID ? 0u : stroke}, outline,
                         RGB((pixel >> 16) & 255, (pixel >> 8) & 255, pixel & 255), false);
                 }
             }
@@ -942,27 +944,32 @@ void prepareLayeredFrame(BYTE* pixels, int stride, SIZE size, int diameter, COLO
     }
 }
 
-bool presentLayeredChromeResize(HWND window, HDC buffer, BYTE* pixels, int stride, const RECT& bounds) {
+bool presentLayeredChromeResize(HWND window, HDC buffer, BYTE* pixels, int stride, const RECT& bounds,
+                                COLORREF viewerOutline) {
     auto* frame = roundedFrame(window);
-    if (!frame || frame->outline == CLR_INVALID) return false;
+    const COLORREF outline = frame ? frame->outline : viewerOutline;
+    if (outline == CLR_INVALID) return false;
     SIZE size{bounds.right - bounds.left, bounds.bottom - bounds.top};
-    const int diameter = std::min({MulDiv(frame->diameterDip, windowDpi(window), 96),
-                                   static_cast<int>(size.cx), static_cast<int>(size.cy)});
-    const int corner = (diameter + 1) / 2;
-    if (diameter < 2 || size.cx < 2 * corner || size.cy < 2 * corner) return false;
-    if (!frame->layeredResize) {
-        const auto style = GetWindowLongPtrW(window, GWL_EXSTYLE);
+    const int diameterDip = frame ? frame->diameterDip : preferredCornerDiameter(CornerTarget::Viewer);
+    const int diameter = MulDiv(diameterDip, windowDpi(window), 96);
+    if (size.cx < diameter + 1 || size.cy < diameter + 1) return false;
+    prepareLayeredFrame(pixels, stride, size, diameter, outline);
+    const auto style = GetWindowLongPtrW(window, GWL_EXSTYLE);
+    if (!(style & WS_EX_LAYERED)) {
         SetLastError(ERROR_SUCCESS);
         if (!SetWindowLongPtrW(window, GWL_EXSTYLE, style | WS_EX_LAYERED) && GetLastError() != ERROR_SUCCESS)
             return false;
-        frame->layeredResize = true;
-        frame->hideFringe();
-        frame->clipSize = {};
-        applyRoundedRegion(window, nullptr, false);
+        if (frame) {
+            frame->layeredResize = true;
+            frame->hideFringe();
+            frame->clipSize = {};
+            applyRoundedRegion(window, nullptr, false);
+        }
     }
-
-    // A layered resize hands Windows the new position, size and translucent silhouette with the pixels.
-    prepareLayeredFrame(pixels, stride, size, diameter, frame->outline);
+    // Submit just after the compositor consumes the previous frame. A
+    // width change in the middle of a composition pass can clip its old
+    // bitmap even when UpdateLayeredWindow already has all the new pixels.
+    if (viewerOutline != CLR_INVALID && (style & WS_EX_LAYERED)) DwmFlush();
     POINT target{bounds.left, bounds.top}, source{};
     BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
     if (UpdateLayeredWindow(window, nullptr, &target, &size, buffer, &source, 0, &blend, ULW_ALPHA)) return true;
@@ -972,20 +979,23 @@ bool presentLayeredChromeResize(HWND window, HDC buffer, BYTE* pixels, int strid
 
 void endLayeredChromeResize(HWND window) {
     auto* frame = roundedFrame(window);
-    if (!frame || !frame->layeredResize) return;
+    if (frame && !frame->layeredResize) return;
     const auto style = GetWindowLongPtrW(window, GWL_EXSTYLE);
-    SetWindowLongPtrW(window, GWL_EXSTYLE, style & ~static_cast<LONG_PTR>(WS_EX_LAYERED));
-    frame->layeredResize = false;
-    frame->update(window);
+    if (style & WS_EX_LAYERED)
+        SetWindowLongPtrW(window, GWL_EXSTYLE, style & ~static_cast<LONG_PTR>(WS_EX_LAYERED));
+    if (frame) {
+        frame->layeredResize = false;
+        frame->update(window);
+    }
 }
 
-void showPreparedToolWindow(HWND window, bool highContrast, HWND initialFocus) {
+void showPreparedToolWindow(HWND window, bool highContrast, HWND initialFocus, int show) {
     // WM_NCACTIVATE can paint a caption before the first queued WM_PAINT.
     // Let visible-only controls paint while DWM still holds the new surface.
     const BOOL hide = TRUE;
     const bool held = !highContrast &&
         SUCCEEDED(DwmSetWindowAttribute(window, DWMWA_CLOAK, &hide, sizeof(hide)));
-    ShowWindow(window, SW_SHOW);
+    ShowWindow(window, show);
     if (initialFocus) SetFocus(initialFocus);
     RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN | RDW_UPDATENOW);
     if (held) {
@@ -993,7 +1003,7 @@ void showPreparedToolWindow(HWND window, bool highContrast, HWND initialFocus) {
         const BOOL reveal = FALSE;
         const HRESULT result = DwmSetWindowAttribute(window, DWMWA_CLOAK, &reveal, sizeof(reveal));
         if (FAILED(result)) {
-            // Do not retain an unreachable tool window on compositor failure.
+            // Do not retain an unreachable window on compositor failure.
             PostMessageW(window, WM_CLOSE, 0, 0);
             return;
         }

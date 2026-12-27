@@ -2,6 +2,7 @@
 #include "animation.h"
 #include "codec_loader.h"
 #include "large_decode.h"
+#include "viewer_cpu.h"
 #include "native_rows.h"
 #include "sdr_color.h"
 #include "linear_color.h"
@@ -75,6 +76,7 @@ struct GroupRun {
             while (!job.failed && job.latest.load(std::memory_order_relaxed) == job.generation) {
                 const auto group = job.next.fetch_add(1);
                 if (group >= job.end) return;
+                viewer::yieldDecodeSlice();
                 job.decode(job.decoder, static_cast<std::uint32_t>(group), id);
             }
         } catch (...) {
@@ -86,7 +88,8 @@ struct GroupRun {
 struct JxlGroups {
     const std::atomic<std::uint64_t>& latest;
     std::uint64_t generation;
-    unsigned limit = std::clamp(std::thread::hardware_concurrency(), 1u, 12u);
+    unsigned limit = viewer::viewerCpuLimited ? (viewer::viewerParallelPreview() ? 2u : 1u) :
+        std::clamp(std::thread::hardware_concurrency(), 1u, 12u);
 
     static int dispatch(void* opaque, void* decoder, JxlParallelRunInit init, JxlParallelRunFunction decode,
                         std::uint32_t first, std::uint32_t end) {
@@ -460,8 +463,11 @@ JxlTimeline readTimeline(const DecodeRequest& request, const std::optional<FileR
 
 class JxlFrames {
 public:
-    explicit JxlFrames(const DecodeRequest& request)
-        : stream_(request, JXL_DEC_BASIC_INFO | JXL_DEC_COLOR_ENCODING | JXL_DEC_FRAME | JXL_DEC_FULL_IMAGE) {}
+    explicit JxlFrames(const DecodeRequest& request, JxlGroups* groups = nullptr)
+        : stream_(request, JXL_DEC_BASIC_INFO | JXL_DEC_COLOR_ENCODING | JXL_DEC_FRAME | JXL_DEC_FULL_IMAGE) {
+        // libjxl retains its default serial runner if registration fails.
+        if (groups && stream_.get()) JxlDecoderSetParallelRunner(stream_.get(), JxlGroups::dispatch, groups);
+    }
     bool read(const DecodeRequest& request, const auto& cancelled, Image& image, bool copyPixels = true,
               std::optional<PixelAlpha> full = {});
     const JxlBasicInfo& info() const { return info_; }
@@ -707,7 +713,11 @@ bool readJxlPreview(const DecodeRequest& request, const std::atomic<std::uint64_
     if (!image.fileBytes || !result.error.empty()) return false;
     const auto cancelled = [&] { return latest.load(std::memory_order_relaxed) != request.generation; };
     const auto revision = request.archive ? std::nullopt : fileRevision(request.path);
-    auto frames = std::make_unique<JxlFrames>(request);
+    // Only the visible preview borrows a second worker. The runner lives
+    // through decoder destruction, including cancellation and animation probes.
+    JxlGroups groups{latest, request.generation, 2};
+    const bool parallel = !request.speculative && !request.thumbnail && viewer::viewerParallelPreview();
+    auto frames = std::make_unique<JxlFrames>(request, parallel ? &groups : nullptr);
     if (!frames->read(request, cancelled, image)) {
         const auto& info = frames->info();
         if (!cancelled() && static_cast<std::uint64_t>(info.xsize) * info.ysize > extendedPixelLimit) {

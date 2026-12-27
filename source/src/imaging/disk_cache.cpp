@@ -430,7 +430,7 @@ bool cacheablePreview(const Image& image) {
            image.animationFrames < 2 && !image.archiveData &&
            !image.archiveTemp && image.regionDecoder != RegionDecoder::Memory && image.regionDecoder != RegionDecoder::Svg &&
            image.regionDecoder != RegionDecoder::Bmp && image.rawSource != RawSource::Full &&
-           !image.quarterJpegPreview &&
+           !image.quarterJpegPreview && !image.progressiveJpegPreview &&
            image.backend.size() < std::size(Record{}.backend) && image.width && image.height;
 }
 

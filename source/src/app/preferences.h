@@ -115,6 +115,7 @@ struct Preferences {
     WindowLayout windowLayout = WindowLayout::Original;
     std::optional<ViewerPlacement> viewerPlacement;
     BorderlessTitleMode borderlessTitle = BorderlessTitleMode::Above;
+    bool showBorderlessBottomBar = true;
     AnimationBarPlacement animationBar = AnimationBarPlacement::Free;
     std::optional<NavigatorPosition> animationBarPosition;
     bool animationBarOverThumbnails = false;
@@ -126,7 +127,7 @@ struct Preferences {
     bool pinThumbnails = true;
     bool checker = true;
     bool canvasChecker = false;
-    BorderlessBackground borderlessBackground = BorderlessBackground::Solid;
+    BorderlessBackground borderlessBackground = BorderlessBackground::Transparent;
     std::optional<COLORREF> canvasColor;
     bool imageShadow = false;
     ShortcutBindings shortcuts{};

@@ -72,7 +72,7 @@ void App::showFirstFrame(const DecodedPreview& decoded, bool allowAlpha) {
     if (renderer_->hasDisplayProfile() && (decoded.image.colorManaged || prefs_.srgbFallback)) return;
     if (!firstFrame_ || firstFramePixels_ || graphicsPreference_ == GraphicsPreference::Warp ||
         (decoded.image.alpha && !allowAlpha) ||
-        decoded.image.animationFrames >= 2 ||
+        (decoded.image.animationFrames >= 2 && (!viewerParallelPreview() || decoded.pixels->linear)) ||
         (view_.mode != ZoomMode::Fit && !reading()) || view_.turns || view_.flipX || view_.flipY) return;
     // Fit uses a 100% ceiling. Lay out the temporary PSD thumbnail at the
     // document bounds so the first frame and the arriving composite coincide.
@@ -106,6 +106,10 @@ void App::showFirstFrame(const DecodedPreview& decoded, bool allowAlpha) {
     ShowWindow(firstFrame_, SW_SHOWNOACTIVATE);
     InvalidateRect(firstFrame_, nullptr, FALSE);
     UpdateWindow(firstFrame_);
+    // A quick JPEG, document thumbnail or cached PNG can arrive long before
+    // the full decode. Start device creation as soon as it is on screen.
+    if (viewerParallelPreview() && !renderer_->ready() && !graphicsPending_ && !preparedGraphics_)
+        startGraphics();
 }
 
 void App::hideFirstFrame() {
@@ -150,20 +154,34 @@ void App::paintFirstFrame(HDC dc) {
     const int y = static_cast<int>(bounds.top);
     const int w = std::max(1, static_cast<int>(bounds.width()));
     const int h = std::max(1, static_cast<int>(bounds.height()));
-    int drawn{};
-    if (firstFrameAlphaBitmap_) {
-        if (!checker && prefs_.checker && !highContrast_)
-            fillChecker(dc, {x, y, x + w, y + h}, darkMode_, dpi_);
-        if (const auto source = CreateCompatibleDC(dc)) {
-            const auto original = SelectObject(source, firstFrameAlphaBitmap_.get());
-            drawn = AlphaBlend(dc, x, y, w, h, source, 0, 0, static_cast<int>(pixels.width),
-                               static_cast<int>(pixels.height), {AC_SRC_OVER, 0, 255, AC_SRC_ALPHA});
-            SelectObject(source, original);
-            DeleteDC(source);
+    const auto draw = [&](int left, int top, int width, int height) -> int {
+        if (!firstFrameAlphaBitmap_)
+            return StretchDIBits(dc, left, top, width, height, 0, 0, pixels.width, pixels.height,
+                                 pixels.bgra.data(), &bitmap, DIB_RGB_COLORS, SRCCOPY);
+        const auto source = CreateCompatibleDC(dc);
+        if (!source) return 0;
+        const auto original = SelectObject(source, firstFrameAlphaBitmap_.get());
+        const auto result = AlphaBlend(dc, left, top, width, height, source, 0, 0, static_cast<int>(pixels.width),
+                                       static_cast<int>(pixels.height), {AC_SRC_OVER, 0, 255, AC_SRC_ALPHA});
+        SelectObject(source, original);
+        DeleteDC(source);
+        return result;
+    };
+    if (firstFrameAlphaBitmap_ && !borderless_ && !checker && prefs_.checker && !highContrast_)
+        fillChecker(dc, {x, y, x + w, y + h}, darkMode_, dpi_);
+    const auto drawn = draw(x, y, w, h);
+    // A cached PNG can cover the retained canvas before the GPU preview is ready.
+    // Use this very frame for the embedded thumbnail without touching the image cache.
+    if (drawn > 0 && holdBrowseFrame_) {
+        if (const auto nav = overview()) {
+            const auto& panel = nav->panel;
+            roundChrome(dc, {std::lround(panel.left), std::lround(panel.top), std::lround(panel.right),
+                             std::lround(panel.bottom)}, dip(16), colors_.overview.background, colors_.overview.border);
+            const auto thumb = pixelBounds(nav->thumbnail);
+            draw(static_cast<int>(thumb.left), static_cast<int>(thumb.top),
+                 static_cast<int>(thumb.width()), static_cast<int>(thumb.height()));
+            paintNavigatorMarks(dc, *nav, colors_.overview.indicator, dip(96));
         }
-    } else {
-        drawn = StretchDIBits(dc, x, y, w, h, 0, 0, pixels.width, pixels.height,
-                              pixels.bgra.data(), &bitmap, DIB_RGB_COLORS, SRCCOPY);
     }
     if (drawn > 0 && !previewPresentedMs_) {
         GdiFlush();
@@ -216,7 +234,7 @@ void App::paintDropCue(HDC dc, RECT rect) {
 }
 
 CanvasMotion App::canvasMotion() const {
-    if (wheelZoom_) return CanvasMotion::Wheel;
+    if (wheelZoom_ || (borderless_ && viewInMotion() && !panHeld())) return CanvasMotion::Wheel;
     if (!viewInMotion()) return CanvasMotion::Still;
     if (panHeld() && (dragging_ || readingGrab_) && !loading_ && image_.animationFrames < 2 &&
         (!reading() || isPhotoshopReading())) return CanvasMotion::Pan;
@@ -235,7 +253,8 @@ bool App::showHdrSwitch() const {
            (image_.gainMapPending || image_.toneMapped || renderer_->sourcePeakNits() > 0);
 }
 
-bool App::drawCanvas() {
+bool App::drawCanvas(std::optional<POINT> layeredOrigin, ResizeCanvas output) {
+    if (borderless_ && titleOpacity_ && !layeredOrigin) updateBorderlessTitle();
     const bool wasHdr = renderer_->usingHdrOutput();
     renderer_->setHdrEnabled(hdrRequested_ && !compareSdr_ && canOutputHdr());
     const float opacity = detailOpacity();
@@ -248,13 +267,13 @@ bool App::drawCanvas() {
             (prefs_.visionToolbar && !qrResults_.empty()) || readingHint_ || reading()}} : std::nullopt;
     CanvasAppearance appearance{
         .background = colors_.canvas,
-        .checker = prefs_.checker && (strip || image_.alpha) && !highContrast_ && !transparent,
+        .checker = !borderless_ && prefs_.checker && (strip || image_.alpha) && !highContrast_,
         .shadow = prefs_.imageShadow && !highContrast_ && !(transparent && image_.alpha),
         .canvasChecker = canvasChecker(),
-        .titleHoverHeight = transparent ? static_cast<UINT>(dip(borderlessTitleHoverDip)) : 0u,
+        .layeredOrigin = layeredOrigin,
         .dropCue = dropCue_,
         .resizeCueOpacity = resizeCueOpacity_,
-        .readingScrollbar = readingScrollbar(),
+        .readingScrollbar = borderless_ ? std::nullopt : readingScrollbar(),
         .webtoon = strip,
         .readingTiles = webtoonDraw_,
         .visionMarks = vision,
@@ -269,12 +288,16 @@ bool App::drawCanvas() {
         .dark = darkMode_,
         .highContrast = highContrast_,
         .manageDisplay = (strip ? prefs_.embeddedIcc : image_.colorManaged) || prefs_.srgbFallback,
-        .liveResize = liveResize_,
+        .liveResize = liveResize_ || (borderless_ && viewInMotion() && !panHeld()),
+        .sizingFrame = sizingFrame_,
         .motion = canvasMotion(),
     };
     if (compareActive()) prepareCompare(appearance);
+    if (output.pixels) return renderer_->drawResize(displayView(), imageSize(), appearance, output);
+    if (smokeResizeCapture_ && sizingFrame_) renderer_->requestCanvasSnapshot();
     if (!renderer_->draw(displayView(), imageSize(), appearance)) return false;
     if (wasHdr != renderer_->usingHdrOutput()) invalidateReadingOverlay();
+    updateBorderlessScroll();
     framePresented(opacity);
     return true;
 }
@@ -339,6 +362,7 @@ void App::paintCanvas(HDC dc) {
     }
     syncCanvasComposition();
     if (hasImage() && drawCanvas()) return;
+    if (borderless_ && !hasImage()) updateBorderlessScroll();
     if (loading_ && !hasImage()) {
         // Publish the background and the static label together. Do not expose
         // a cleared canvas between the previous presentation and this one.
@@ -565,6 +589,18 @@ void App::paintButton(HWND button, HDC dc) {
 }
 
 void App::paintButton(HWND button, HDC dc, RECT rect) {
+    if (GetParent(button) == bottomGrip_) {
+        const int id = GetDlgCtrlID(button);
+        const bool pressed = (Button_GetState(button) & BST_PUSHED) != 0;
+        const bool hot = hovered_ == button || pressed;
+        const auto face = !hot ? colors_.chrome : (highContrast_ || pressed) ? colors_.selected : colors_.hover;
+        const auto ink = !IsWindowEnabled(button) ? colors_.subtle : highContrast_ && hot ? colors_.accentText : colors_.text;
+        const auto glyph = id == RotateLeft ? Glyph::RotateLeft : id == RotateRight ? Glyph::RotateRight :
+            id == frameLockButton ? (frameLocked_ ? Glyph::LongImageLock : Glyph::LongImageUnlock) : Glyph::Borderless;
+        fill(dc, rect, face);
+        drawChromeGlyph(dc, rect, glyph, dpi_, ink, face);
+        return;
+    }
     const auto id = static_cast<Command>(GetDlgCtrlID(button));
     if (isReadingButton(button)) {
         const bool enabled = IsWindowEnabled(button) != FALSE;
@@ -649,11 +685,10 @@ void App::paintButton(HWND button, HDC dc, RECT rect) {
                              (pressedCaption_ == button && hovered_ == button);
         const bool hot = hovered_ == button || pressed;
         const bool close = id == Exit;
-        const COLORREF background = !hot ? titleBackground(title) :
+        const COLORREF background = !hot ? colors_.chrome :
             highContrast_ ? colors_.selected : close ? (pressed ? ui::closePressed : ui::closeHover) :
             pressed ? colors_.selected : colors_.hover;
-        const COLORREF normalInk = title == insideTitle_ && !highContrast_ ? RGB(246, 246, 246) :
-                                   title != window || GetActiveWindow() == window ? colors_.text : colors_.subtle;
+        const COLORREF normalInk = title != window || GetActiveWindow() == window ? colors_.text : colors_.subtle;
         const COLORREF ink = hot && highContrast_ ? colors_.accentText : hot && close ? RGB(255, 255, 255) : normalInk;
         const Glyph symbol = close ? Glyph::Close : id == CaptionMinimize ? Glyph::Minus :
                              IsZoomed(window) ? Glyph::Restore : Glyph::Maximize;

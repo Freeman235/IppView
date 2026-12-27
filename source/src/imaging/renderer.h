@@ -55,11 +55,17 @@ struct ComparisonDraw {
     std::wstring leftLabel, rightLabel;
 };
 
+// Borrowed BGRA subrectangle of the frame DIB. Stride is in pixels.
+struct ResizeCanvas {
+    BYTE* pixels{};
+    UINT stride{}, width{}, height{};
+};
+
 struct CanvasAppearance {
     COLORREF background{};
     bool checker{}, shadow{};
     bool canvasChecker{};
-    UINT titleHoverHeight{};
+    std::optional<POINT> layeredOrigin;
     bool dropCue{};
     float resizeCueOpacity{};
     std::optional<ReadingScrollbar> readingScrollbar;
@@ -74,7 +80,7 @@ struct CanvasAppearance {
     float detailOpacity{1};
     std::array<float, 2> navigationOpacity{};
     bool dark{}, highContrast{}, manageDisplay{};
-    bool liveResize{};
+    bool liveResize{}, sizingFrame{};
     CanvasMotion motion{CanvasMotion::Still};
     std::optional<ComparisonDraw> comparison;
 
@@ -153,6 +159,7 @@ public:
     void restoreBitmap(Bitmap bitmap) { image_ = std::move(bitmap); }
     bool updateFrame(const PixelBuffer& pixels);
     PixelBuffer snapshot() const;
+    PixelBuffer layeredSnapshot() const;
     void requestCanvasSnapshot();
     PixelBuffer takeCanvasSnapshot();
     bool setDetail(const PixelBuffer& pixels, DetailRegion location, std::uint64_t generation = 0,
@@ -220,6 +227,8 @@ public:
     bool hasDisplayProfile() const { return !displayProfile_.empty() && !displayProfileFailed_; }
     bool usingDisplayProfile() const { return displayProfileActive_; }
     bool draw(const View& view, Point image, const CanvasAppearance& appearance);
+    bool drawResize(const View& view, Point image, const CanvasAppearance& appearance, ResizeCanvas output);
+    void endResize() { resizeTarget_.Reset(); resizeReadback_.Reset(); }
 
 private:
     friend struct RendererChecks; // build-kit/check_core_review.cpp
@@ -277,12 +286,14 @@ private:
     bool presentComposed(SIZE viewport);
     void releaseComposition();
     bool resizeLayered(UINT width, UINT height);
-    bool presentLayered(UINT titleHoverHeight);
+    bool presentLayered(std::optional<POINT> destination);
     void releaseLayered();
     bool buildDisplayTransform(bool linearSource);
     bool setPresentationFormat(bool floating);
     bool prepareLinearEffect();
     bool drawFrame(const View& view, Point image, const CanvasAppearance& appearance, RECT client, bool floating);
+    HRESULT drawScene(const View& view, Point image, const CanvasAppearance& appearance, Point canvas,
+                      D2D1_COLOR_F background, bool stretch, bool clip);
     D2D1_COLOR_F uiColor(D2D1_COLOR_F color) const;
     void sampleOutput();
     bool resize(UINT width, UINT height, bool keepBuffers);
@@ -329,6 +340,7 @@ private:
     Microsoft::WRL::ComPtr<ID2D1DeviceContext> context_;
     Microsoft::WRL::ComPtr<ID2D1Bitmap1> surface_;
     Bitmap layeredReadback_;
+    Bitmap resizeTarget_, resizeReadback_;
     PixelBuffer canvasSnapshot_;
     bool captureCanvas_{};
     HDC layeredDc_{};

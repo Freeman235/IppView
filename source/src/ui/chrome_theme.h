@@ -66,15 +66,19 @@ struct ChromeControlPlacement {
 void placeChromeControls(HWND parent, std::span<const ChromeControlPlacement> controls, bool separatePaint);
 
 enum class ChromeResize { Default, PrepareClip, ComposeFrame, PaintViewerFrame };
-void showPreparedToolWindow(HWND window, bool highContrast, HWND initialFocus = nullptr);
+void showPreparedToolWindow(HWND window, bool highContrast, HWND initialFocus = nullptr, int show = SW_SHOW);
 void styleChromeWindow(HWND window, COLORREF chrome, bool dark, bool highContrast,
                        CornerTarget target, ChromeResize resize = ChromeResize::Default);
 bool composingChromeResize(HWND window);
 bool composeChromeResize(HWND window, HDC buffer, SIZE extent, const std::function<void(HDC, RECT)>& paintClient);
 bool presentChromeResize(HWND window, HDC buffer, SIZE extent);
 // Finish an opaque GDI surface with premultiplied antialiased corners. Stride is in pixels.
-void prepareLayeredFrame(BYTE* pixels, int stride, SIZE size, int diameter, COLORREF outline);
-bool presentLayeredChromeResize(HWND window, HDC buffer, BYTE* pixels, int stride, const RECT& bounds);
+// CLR_INVALID keeps the surface color right up to the edge, without painting a stroke.
+enum class FrameCorners { All, TopOnly };
+void prepareLayeredFrame(BYTE* pixels, int stride, SIZE size, int diameter, COLORREF outline,
+                         FrameCorners corners = FrameCorners::All);
+bool presentLayeredChromeResize(HWND window, HDC buffer, BYTE* pixels, int stride, const RECT& bounds,
+                                COLORREF viewerOutline = CLR_INVALID);
 void endLayeredChromeResize(HWND window);
 void styleUtilityDialog(HWND dialog, bool dark, bool highContrast, CornerTarget target);
 void styleUtilityControls(HWND dialog, std::span<const int> darkEdits, std::span<const int> buttons);

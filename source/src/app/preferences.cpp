@@ -80,6 +80,7 @@ constexpr std::array fields{
     BooleanField{L"appearance", L"showImageInfo", &Preferences::showImageInfo},
     BooleanField{L"appearance", L"showZoomPercentage", &Preferences::showZoom},
     BooleanField{L"appearance", L"showZoomSlider", &Preferences::showZoomSlider},
+    BooleanField{L"appearance", L"showBorderlessBottomBar", &Preferences::showBorderlessBottomBar},
     BooleanField{L"appearance", L"zoomWithWindow", &Preferences::zoomWithWindow},
     BooleanField{L"appearance", L"showThumbnails", &Preferences::showThumbnails},
     BooleanField{L"appearance", L"pinThumbnails", &Preferences::pinThumbnails},
@@ -397,7 +398,7 @@ Preferences loadPreferences(const fs::path& path) {
     result.canvasColor = unsignedValue(section(root.Get(), L"appearance").Get(), L"canvasColor", 0xffffff);
     const auto borderlessBackground = stringValue(root.Get(), L"appearance", L"borderlessBackground");
     if (borderlessBackground == L"checker") result.borderlessBackground = BorderlessBackground::Checker;
-    else if (borderlessBackground == L"transparent") result.borderlessBackground = BorderlessBackground::Transparent;
+    else if (borderlessBackground == L"solid") result.borderlessBackground = BorderlessBackground::Solid;
     result.shortcuts = readShortcuts(root.Get());
     if (stringValue(root.Get(), L"appearance", L"toolbarMode") == L"overlay") result.toolbar = ToolbarMode::Overlay;
     const auto corners = stringValue(root.Get(), L"appearance", L"windowCorners");

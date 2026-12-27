@@ -677,8 +677,21 @@ bool readCompatiblePicture(std::wstring_view extension, const DecodeRequest& req
 
 bool finishCompatiblePicture(CompatiblePixels& pixels, const DecodeRequest& request, Image& image,
                              std::optional<PixelAlpha> full, const wchar_t* backend) {
-    if (!copyExternalPixels({pixels.bgra.data(), pixels.w, pixels.h, pixels.w * 4,
-                             pixels.format, pixels.icc}, request, image, full)) return false;
+    // Opaque BGRA is already premultiplied. Transfer the decoded canvas when
+    // neither scaling nor profile conversion is needed.
+    const bool native = !full && !pixels.alpha && pixels.icc.empty() &&
+        pixels.format == GUID_WICPixelFormat32bppBGRA && pixels.w && pixels.h &&
+        pixels.bgra.size() <= previewByteLimit && pixels.bgra.size() == size_t{pixels.w} * pixels.h * 4 &&
+        (request.exactPreviewSize ? pixels.w == request.maxWidth && pixels.h == request.maxHeight :
+            std::pair{pixels.w, pixels.h} == previewSize(pixels.w, pixels.h, request.maxWidth, request.maxHeight));
+    if (native) {
+        image.width = pixels.w;
+        image.height = pixels.h;
+        image.exifOrientation = 1;
+        image.colorManaged = image.hasEmbeddedIcc = false;
+        image.preview = {pixels.w, pixels.h, std::move(pixels.bgra)};
+    } else if (!copyExternalPixels({pixels.bgra.data(), pixels.w, pixels.h, pixels.w * 4,
+                                    pixels.format, pixels.icc}, request, image, full)) return false;
     image.hasEmbeddedIcc |= pixels.hasEmbeddedIcc;
     image.pages = pixels.pages;
     if (pixels.linear) image.preview.linear = std::move(pixels.linear);

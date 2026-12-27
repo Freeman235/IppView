@@ -106,7 +106,9 @@ void App::layoutReadingHint() {
         return;
     }
 
-    const bool floating = renderer_->transparent();
+    // A child follows the old client origin until its own SetWindowPos.
+    // During sizing, keep the strip at its screen anchor across both moves.
+    const bool floating = renderer_->transparent() || sizingFrame_;
     HWND& parent = floating ? readingPopup_ : readingPanel_;
     const HWND other = floating ? readingPanel_ : readingPopup_;
     if (!parent) {
@@ -265,7 +267,10 @@ std::pair<Point, ReadingEdge> App::readingDock() const {
                 static_cast<ReadingEdge>(i)};
     }
     float center = area.right - dip(65);
-    if (prefs_.readingTools != ReadingToolsMode::Timed && captionHeight_ && IsWindowVisible(captionPin_)) {
+    if (prefs_.readingTools != ReadingToolsMode::Timed && captionHeight_ && paintsResizeChrome()) {
+        const auto pin = captionPinLeft_ + dip(ui::captionAction) / 2;
+        center = static_cast<float>(prefs_.windowLayout == WindowLayout::Gallery ? pin : pin + dip(ui::captionAction) / 2);
+    } else if (prefs_.readingTools != ReadingToolsMode::Timed && captionHeight_ && IsWindowVisible(captionPin_)) {
         RECT pin{}, more{};
         GetWindowRect(captionPin_, &pin);
         GetWindowRect(captionMore_, &more);
@@ -300,7 +305,7 @@ Rect App::readingStripBounds(int width, int height) const {
     float x = timed ? area.right - width - dip(42) : anchor.x - width / 2.0f;
     float y = area.top + dip(movable ? 16 : 8);
     const float minX = area.left + dip(8);
-    const float maxX = std::max(minX, area.right - width - dip(reading() ? 35 : 8));
+    const float maxX = std::max(minX, area.right - width - dip(reading() && !borderless_ ? 35 : 8));
     const float minY = area.top + dip(8);
     const float maxY = std::max(minY, area.bottom - height - dip(8));
     if (movable) {
@@ -309,7 +314,7 @@ Rect App::readingStripBounds(int width, int height) const {
             y = readingDragCenter_->y - height / 2.0f;
         } else {
             if (edge == ReadingEdge::Left) x = area.left + dip(16);
-            if (edge == ReadingEdge::Right) x = area.right - width - dip(reading() ? 35 : 16);
+            if (edge == ReadingEdge::Right) x = area.right - width - dip(reading() && !borderless_ ? 35 : 16);
             if (edge == ReadingEdge::Bottom) y = area.bottom - height - dip(16);
             if (edge == ReadingEdge::Left || edge == ReadingEdge::Right) y = anchor.y - height / 2.0f;
         }
@@ -647,6 +652,7 @@ void App::setReadingWidth(ReadingWidth width) {
     releaseReadingScrollbar();
     chooseReadingWidth(width);
     if (!inWebtoon()) view_.pan.x = 0;
+    if (borderless_) fitBorderlessFrame();
     scheduleProgress();
     refresh();
 }

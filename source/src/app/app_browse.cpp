@@ -233,7 +233,8 @@ void App::cancelPreviewWork() {
 }
 
 void App::schedulePreload() {
-    if (!inWebtoon() && hasImage() && presentedMs_ && !loading_ && !scanning_ && collectionSize() > 1)
+    if (!inWebtoon() && hasImage() && presentedMs_ && !loading_ && !scanning_ && collectionSize() > 1 &&
+        (browseAhead_ || slideshow_ || activeArchive_))
         SetTimer(window, preloadTimer, limitedCpu_ ? 300 : 150, nullptr);
 }
 
@@ -244,7 +245,7 @@ void App::preloadAdjacent() {
     if (activeDetail_ && activeDetail_->bytes() > regionByteLimit) return;
     const auto viewport = canvasSize();
     if (viewport.x * viewport.y >= 6 * MiB) return;
-    if (dragging_ || seeking_ || movingOverview_ || pendingDetail_) {
+    if (dragging_ || seeking_ || movingOverview_ || pendingDetail_ || viewInMotion() || wheelZoom_) {
         schedulePreload();
         return;
     }
@@ -380,13 +381,15 @@ void App::choose() {
     dialog.lpstrFile = buffer.data();
     dialog.nMaxFile = static_cast<DWORD>(buffer.size());
     dialog.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
-    if (!loading_ && !renderer_->ready() && !limitedCpu_ && graphicsPreference_ == GraphicsPreference::LowPower) {
+    if (!loading_ && !renderer_->ready() && (!limitedCpu_ || viewerParallelPreview()) &&
+        graphicsPreference_ == GraphicsPreference::LowPower) {
         fileDialogOpen_ = true;
         startGraphics();
     }
     const bool selected = GetOpenFileNameW(&dialog) != FALSE;
     if (selected) open(buffer.c_str());
-    if (std::exchange(fileDialogOpen_, false) && !loading_ && !dropHover_ && !renderer_->ready())
+    if (std::exchange(fileDialogOpen_, false) && !loading_ && !dropHover_ && !renderer_->ready() &&
+        !viewerParallelPreview())
         cancelGraphicsPreparation();
 }
 

@@ -94,7 +94,8 @@ private:
 };
 } // namespace
 
-void App::prepareStartup(bool startupImage, bool diagnostics) {
+void App::prepareStartup(bool startupImage, bool diagnostics, ViewerCpuBudget budget) {
+    cpuBudget_ = std::move(budget);
     DWORD_PTR affinity{}, systemAffinity{};
     const auto logicalProcessors = GetProcessAffinityMask(GetCurrentProcess(), &affinity, &systemAffinity) && affinity
         ? static_cast<unsigned>(std::popcount(affinity)) : GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
@@ -103,8 +104,8 @@ void App::prepareStartup(bool startupImage, bool diagnostics) {
     prefs_ = appliedPrefs_ = savedPrefs_ = loadPreferences(configPath_);
     if (prefs_.softwareRendering && graphicsPreference_ == GraphicsPreference::LowPower)
         graphicsPreference_ = GraphicsPreference::Warp;
-    // Prepare the device while the shell creates the viewer and controls.
-    // startGraphics rechecks the monitor after restoring the window placement.
+    // Under a shared quota let the decoder produce a visible frame before
+    // the driver consumes the startup budget. Empty windows prewarm below.
     if (startupImage && !limitedCpu_ && graphicsPreference_ == GraphicsPreference::LowPower)
         startGraphics(diagnostics);
 }
@@ -189,7 +190,19 @@ bool App::init(HINSTANCE instance, bool diagnostics) {
     insideTitle_ = CreateWindowExW(WS_EX_CONTROLPARENT | WS_EX_LAYERED, borderlessTitleClass, nullptr,
                                    WS_CHILD | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
                                    0, 0, 1, 1, window, nullptr, instance, this);
-    if (!outsideTitle_ || !insideTitle_) return false;
+    bottomGrip_ = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED, borderlessTitleClass, nullptr,
+                                  WS_POPUP | WS_CLIPCHILDREN, 0, 0, 1, 1, window, nullptr, instance, this);
+    borderlessScroll_ = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED, borderlessScrollClass,
+                                       nullptr, WS_POPUP, 0, 0, 1, 1, window, nullptr, instance, this);
+    if (!outsideTitle_ || !insideTitle_ || !bottomGrip_ || !borderlessScroll_) return false;
+    for (const int id : std::array<int, 4>{RotateLeft, RotateRight, frameLockButton, frameExitButton}) {
+        const auto label = id == RotateLeft ? L"向左旋转" : id == RotateRight ? L"向右旋转" :
+                           id == frameLockButton ? L"锁定" : L"退出无边框模式";
+        const HWND button = CreateWindowExW(0, L"BUTTON", tr(label),
+            WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 1, 1, bottomGrip_,
+            reinterpret_cast<HMENU>(static_cast<UINT_PTR>(id)), instance, nullptr);
+        if (!button || !SetWindowSubclass(button, toolProc, 1, reinterpret_cast<DWORD_PTR>(this))) return false;
+    }
     for (HWND title : {outsideTitle_, insideTitle_}) {
         const HWND close = CreateWindowExW(0, L"BUTTON", tr(L"关闭窗口"), WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
                                            0, 0, 1, 1, title, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(Exit)),
@@ -199,6 +212,7 @@ bool App::init(HINSTANCE instance, bool diagnostics) {
     if (!usesLegacyWindowChrome()) {
         const COLORREF noBorder = DWMWA_COLOR_NONE;
         DwmSetWindowAttribute(outsideTitle_, DWMWA_BORDER_COLOR, &noBorder, sizeof(noBorder));
+        DwmSetWindowAttribute(bottomGrip_, DWMWA_BORDER_COLOR, &noBorder, sizeof(noBorder));
     }
     renderer_ = std::make_unique<Renderer>(canvas, graphicsPreference_);
     if (graphics_) graphics_->bindWindow(window);
@@ -251,6 +265,7 @@ bool App::init(HINSTANCE instance, bool diagnostics) {
     DragAcceptFiles(bar_, TRUE);
     DragAcceptFiles(outsideTitle_, TRUE);
     DragAcceptFiles(insideTitle_, TRUE);
+    DragAcceptFiles(bottomGrip_, TRUE);
     if (const auto target = Microsoft::WRL::Make<FileDropTarget>(*this))
         registeredDropTarget_ = SUCCEEDED(RegisterDragDrop(window, target.Get()));
     navigator_ = std::make_unique<NavigatorWindow>(window, [this](Point target) { seekTarget(target); },
@@ -319,6 +334,7 @@ void App::saveViewerPlacement() {
 }
 
 Point App::canvasSize() const {
+    if (roundedDragCanvasSize_) return *roundedDragCanvasSize_;
     RECT rect{};
     GetClientRect(canvas, &rect);
     return {static_cast<float>(rect.right), static_cast<float>(rect.bottom)};
@@ -347,6 +363,16 @@ int App::runMessageLoop() {
     SetFocus(canvas);
     updates_.initialize(configPath_, smoke_);
     scheduleUpdateCheck();
+    // File drops can arrive without any DragEnter (WM_DROPFILES). Warm only
+    // the device after the empty window is visible, on its actual monitor.
+    if (viewerParallelPreview() && current_.empty() && !loading_ && !archiveScanning_ &&
+        !renderer_->ready() && graphicsPreference_ == GraphicsPreference::LowPower && IsWindowVisible(window)) {
+        try {
+            startGraphics();
+        } catch (const std::exception&) {
+            graphicsPending_ = false;
+        }
+    }
     MSG message{};
     while (nextMessage(message)) {
         if (message.message == WM_MOUSEMOVE && message.hwnd == canvas && dragging_) {
@@ -379,16 +405,19 @@ bool App::nextMessage(MSG& message) {
     using namespace std::chrono;
     // WM_TIMER is limited to 10 ms. Wait for input and a one-shot frame
     // deadline together, falling back to a timed message wait on older builds.
-    while (wheelZoom_ || panPending_) {
+    while (wheelZoom_ || frameZoom_ || panPending_) {
         const auto now = steady_clock::now();
         if (panPending_ && now >= nextPanFrame_) presentPanFrame(now);
+        if (frameZoom_ && now >= frameZoom_->next) advanceFrameZoom(now);
         if (wheelZoom_ && now >= wheelZoom_->next) {
             advanceWheelZoom(now);
             invalidateCanvas();
         }
         if (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) return message.message != WM_QUIT;
-        if (!wheelZoom_ && !panPending_) break; // PeekMessage can dispatch sent messages.
-        const auto deadline = panPending_ ? nextPanFrame_ : wheelZoom_->next;
+        if (!wheelZoom_ && !panPending_ && !frameZoom_) break; // PeekMessage can dispatch sent messages.
+        auto deadline = panPending_ ? nextPanFrame_ : Clock::time_point::max();
+        if (wheelZoom_) deadline = std::min(deadline, wheelZoom_->next);
+        if (frameZoom_) deadline = std::min(deadline, frameZoom_->next);
         const auto remaining = deadline - steady_clock::now();
         if (remaining <= steady_clock::duration::zero()) continue;
         HANDLE timer = frameTimer_.get();
@@ -403,6 +432,7 @@ bool App::nextMessage(MSG& message) {
         if (result != WAIT_OBJECT_0 + 1) armedFrame_ = {};
         if (result == WAIT_FAILED) {
             wheelZoom_.reset();
+            frameZoom_.reset();
             if (panPending_) presentPanFrame(steady_clock::now());
             invalidateCanvas();
         }
@@ -419,6 +449,7 @@ void App::shutdown() {
     compare_ = {};
     flushProgress();
     wheelZoom_.reset();
+    frameZoom_.reset();
     resetLivePhoto();
     liveProbe_.reset();
     liveClip_.reset();

@@ -21,14 +21,18 @@ float zoomSliderScale(int position) {
                                          static_cast<float>(position) / zoomSliderMax);
 }
 
-Clock::duration refreshInterval(HWND window) {
+Clock::duration refreshInterval(HWND window, bool layered, Point viewport) {
     MONITORINFOEXW monitor{};
     monitor.cbSize = sizeof(monitor);
     DEVMODEW mode{};
     mode.dmSize = sizeof(mode);
     const bool known = GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &monitor) &&
         EnumDisplaySettingsW(monitor.szDevice, ENUM_CURRENT_SETTINGS, &mode) && mode.dmDisplayFrequency > 1;
-    return std::chrono::duration_cast<Clock::duration>(std::chrono::seconds(1)) / (known ? mode.dmDisplayFrequency : 60);
+    // UpdateLayeredWindow transfers the entire surface even when the visible
+    // source changes by one pixel. Coalesce large readbacks at 60 Hz.
+    const unsigned limit = layered && viewport.x * viewport.y >= 1024 * 1024 ? 60 : 120;
+    const unsigned hz = std::min<unsigned>(known ? mode.dmDisplayFrequency : 60, limit);
+    return std::chrono::duration_cast<Clock::duration>(std::chrono::seconds(1)) / hz;
 }
 } // namespace
 
@@ -60,10 +64,37 @@ void App::advanceWheelZoom(Clock::time_point now) {
     frame.manualScale = std::lerp(motion.from.manualScale, view_.manualScale, t);
     frame.pan.x = std::lerp(motion.from.pan.x, view_.pan.x, t);
     frame.pan.y = std::lerp(motion.from.pan.y, view_.pan.y, t);
-    motion.next = std::min(motion.start + duration, now + microseconds(3500));
+    motion.next = std::min(motion.start + duration, now + microseconds(8333));
     if (!expensivePngDetail() && !deferProgressiveDetail() &&
         elapsed >= milliseconds(13) && pendingDetail_ && !pendingDetail_->submittedAt &&
         !dragging_ && !liveResize_) requestDetail();
+}
+
+void App::advanceFrameZoom(Clock::time_point now) {
+    if (!borderless_ || frameLocked_ || loading_ || !hasImage() || reading() || liveResize_ ||
+        IsZoomed(window) || IsIconic(window) || windowDragOffset_) {
+        frameZoom_.reset();
+        return;
+    }
+    using namespace std::chrono;
+    const auto motion = *frameZoom_;
+    constexpr auto duration = milliseconds(60);
+    const bool final = now - motion.start >= duration;
+    const float t = final ? 1.f : std::chrono::duration<float>(now - motion.start).count() / .060f;
+    const float scale = std::lerp(motion.from, motion.target, t * (2.f - t));
+    frameZoom_->next = std::min(motion.start + duration, now + motion.interval);
+    POINT at{std::lround(motion.screen.x), std::lround(motion.screen.y)};
+    ScreenToClient(canvas, &at);
+    const bool published = fitBorderlessFrame(scale, Point{static_cast<float>(at.x), static_cast<float>(at.y)});
+    if (final) {
+        frameZoom_.reset();
+        finishViewMotion();
+        syncNavigator();
+    } else if (!published) {
+        invalidateCanvas();
+        UpdateWindow(canvasWindow());
+    }
+    if (published && !final) ValidateRect(window, nullptr);
 }
 
 void App::zoom(float multiplier, Point point, bool wheelInput) {
@@ -92,18 +123,60 @@ void App::zoom(float multiplier, Point point, bool wheelInput) {
     }
     const auto viewport = canvasSize();
     const auto source = firstFramePixels_ ? firstFrameImageSize_ : imageSize();
+    const bool follow = borderless_ && !frameLocked_ && !IsZoomed(window);
+    bool published = false;
     View from = displayView();
-    const bool animate = wheelInput && !reading() && !loading_ && !firstFramePixels_ && !liveResize_ &&
+    const bool animate = !borderless_ && wheelInput && !reading() && !loading_ && !firstFramePixels_ && !liveResize_ &&
         !dragging_ && !movingOverview_ && image_.animationFrames < 2 && !IsIconic(window);
-    view_.zoom(viewport, source, point, multiplier);
     beginViewMotion();
+    if (follow && !reading()) {
+        const float old = view_.scale(viewport, source);
+        const bool smooth = wheelInput && !loading_ && !firstFramePixels_ && !liveResize_ &&
+            !dragging_ && !windowDragOffset_ && !movingOverview_ && !ocrDockWidth_ && image_.animationFrames < 2 &&
+            viewInMotion() && !IsIconic(window);
+        const float base = smooth && frameZoom_ ? frameZoom_->target : old;
+        const auto extent = view_.orientedSize(source);
+        const float minimum = std::min(old, std::max({View::minManualScale, dip(borderlessMinWidth) / extent.x,
+                                                       dip(borderlessMinHeight) / extent.y}));
+        const float next = std::clamp(base * multiplier, minimum, std::max(old, View::maxManualScale));
+        if (smooth) {
+            const auto bounds = view_.bounds(viewport, source);
+            POINT screen{std::lround(point.x), std::lround(point.y)};
+            ClientToScreen(canvas, &screen);
+            const Point location{static_cast<float>(screen.x), static_cast<float>(screen.y)};
+            Point pixel{(point.x - bounds.left) / old, (point.y - bounds.top) / old};
+            if (frameZoom_ && frameZoom_->screen.x == location.x && frameZoom_->screen.y == location.y)
+                pixel = frameZoom_->pixel;
+            const auto interval = frameZoom_ ? frameZoom_->interval :
+                refreshInterval(window, renderer_->transparent(), viewport);
+            const auto due = frameZoom_ ? std::max(now, frameZoom_->next) : now;
+            ensureFrameTimer();
+            cancelDetailRequest();
+            // Retarget from the visible frame. Preserve the exact destination for
+            // subsequent notches even when the compositor has skipped a frame.
+            frameZoom_ = FrameZoom{old, next, location, pixel, now - std::chrono::milliseconds(5), due, interval};
+            if (InSendMessage()) PostMessageW(window, WM_NULL, 0, 0);
+            return;
+        }
+        frameZoom_.reset();
+        view_.mode = ZoomMode::Manual;
+        view_.manualScale = old;
+        published = fitBorderlessFrame(next, point);
+    } else {
+        view_.zoom(viewport, source, point, multiplier);
+        if (follow) fitBorderlessFrame();
+    }
     if (reading()) layoutReadingHint();
     // A burst below 1:1 crosses several different resampling densities. Draw
     // every new transform immediately but let consecutive ticks share one crop.
     const bool resampling = image_.regionDecoder == RegionDecoder::IppStill &&
         view_.mode == ZoomMode::Manual && view_.manualScale < 1;
     const bool jpeg = image_.regionDecoder == RegionDecoder::Jpeg;
-    refresh(rapid ? (expensivePngDetail() ? 50 : (resampling || jpeg) ? 20 : 0) : 0);
+    const UINT delay = rapid ? (expensivePngDetail() ? 50 : (resampling || jpeg) ? 20 : 0) : 0;
+    // Once manual mode is selected the next wheel tick changes only the scale.
+    refresh(delay, !(animate && rapid && from.mode == ZoomMode::Manual));
+    if (published) ValidateRect(window, nullptr);
+    else if (follow && !loading_ && !firstFramePixels_) UpdateWindow(canvasWindow());
     if (animate) {
         from.manualScale = from.scale(viewport, source);
         from.clamp(viewport, source);
@@ -135,6 +208,9 @@ void App::setMode(ZoomMode mode) {
         else beforeWidth_.reset();
         view_.setMode(mode, canvasSize(), firstFramePixels_ ? firstFrameImageSize_ : imageSize());
     }
+    if (borderless_)
+        fitBorderlessFrame(mode == ZoomMode::Fit ? 0.f :
+            view_.scale(canvasSize(), firstFramePixels_ ? firstFrameImageSize_ : imageSize()));
     refresh();
 }
 
@@ -151,6 +227,13 @@ void App::wheel(int delta, bool ctrl, Point point) {
         POINT screen{static_cast<LONG>(point.x), static_cast<LONG>(point.y)};
         ClientToScreen(canvas, &screen);
         if (thumbnailStrip_->wheelAt(screen, delta)) return;
+    }
+    if (borderless_ && !reading() && !ctrl) {
+        if (const auto bar = readingScrollbar(); bar && bar->track.contains(point)) {
+            setReadingOffset(readingOffset() - static_cast<double>(dip(96)) * delta / WHEEL_DELTA);
+            viewportChanged();
+            return;
+        }
     }
     if (!ctrl && reading() && (hasImage() || firstFramePixels_)) {
         const double speed = prefs_.customReadingWheel ? prefs_.readingWheelPercent / 100.0 : 1.0;
@@ -174,8 +257,11 @@ void App::wheel(int delta, bool ctrl, Point point) {
 }
 
 std::optional<Overview> App::overview() const {
-    if (externalOverview_ || !wantsNavigator()) return {};
+    const bool provisional = loading_ && holdBrowseFrame_ && firstFramePixels_;
+    if (externalOverview_ || (!hasImage() && !provisional) || !wantsNavigator()) return {};
     const Point size = canvasSize();
+    const auto source = provisional ? firstFrameImageSize_ : imageSize();
+    if (prefs_.navigator == NavigatorMode::Auto && !view_.clipped(size, source)) return {};
     if (size.x < dip(300) || size.y < dip(160)) return {};
     const float width = std::min(size.x / 3, static_cast<float>(dip(ui::navigatorWidth)));
     const float height = std::min(size.y * 0.45f, static_cast<float>(dip(ui::navigatorHeight)));
@@ -184,24 +270,27 @@ std::optional<Overview> App::overview() const {
     const float left = saved ? roomX * saved->x / 10000.0f : std::max(0.0f, roomX - dip(16));
     const auto defaultTop = !slideshow_ || reading() ? readingControlsTop() + dip(44) : dip(12);
     const float top = saved ? roomY * saved->y / 10000.0f : std::min(roomY, static_cast<float>(defaultTop));
-    return makeOverview({left, top, left + width, top + height}, displayView().bounds(size, imageSize()), size,
+    return makeOverview({left, top, left + width, top + height}, displayView().bounds(size, source), size,
                         static_cast<float>(dip(8)), static_cast<float>(dip(22)));
 }
 
 bool App::wantsNavigator() const {
     return !compareActive() && !inWebtoon() && (!reading() || !prefs_.readingScrollbar || prefs_.navigator == NavigatorMode::Detached ||
             prefs_.navigator == NavigatorMode::Left || prefs_.navigator == NavigatorMode::Right) &&
-           prefs_.navigator != NavigatorMode::Off && hasImage() && !fullscreen_ && !borderless_ && !IsIconic(window) &&
-           (prefs_.navigator != NavigatorMode::Auto || view_.clipped(canvasSize(), imageSize()));
+           prefs_.navigator != NavigatorMode::Off && !fullscreen_ && !borderless_ && !IsIconic(window);
 }
 
 void App::syncNavigator() {
     if (!navigator_) return;
-    const bool previous = std::exchange(externalOverview_, false);
     const auto mode = prefs_.navigator;
     const bool detached = mode == NavigatorMode::Detached;
     const bool external = detached || mode == NavigatorMode::Right || mode == NavigatorMode::Left;
-    if (external && IsWindowVisible(window) && wantsNavigator()) {
+    const bool eligible = external && IsWindowVisible(window) && wantsNavigator();
+    // Switching files may move the old thumbnail into the texture cache. The
+    // layered window already owns its pixels, just as the canvas owns its last frame.
+    if (eligible && externalOverview_ && loading_ && holdBrowseFrame_) return;
+    const bool previous = std::exchange(externalOverview_, false);
+    if (eligible && hasImage()) {
         const int width = dip(196), height = dip(160);
         if (const auto placement = navigatorPlacement(window, mode, prefs_.navigatorDesktop, prefs_.navigatorDockY,
                                                       width, height, dip(detached ? 8 : 2))) {
@@ -385,14 +474,21 @@ void App::seekTarget(Point target) {
 }
 
 void App::mouseDown(Point point) {
-    if (wheelZoom_) {
+    if (wheelZoom_ || frameZoom_) {
         wheelZoom_.reset();
+        frameZoom_.reset();
         invalidateCanvas();
     }
     hideReadingTooltip(true);
     SetFocus(canvasWindow());
     stopReadingScroll();
     if (!hasImage()) return;
+    if (borderless_ && !reading() && !compareActive() && !view_.clipped(canvasSize(), imageSize())) {
+        POINT screen{std::lround(point.x), std::lround(point.y)};
+        ClientToScreen(canvasWindow(), &screen);
+        startWindowDrag(screen);
+        return;
+    }
     if (compareActive() && compare_.split) {
         const bool left = point.x < compareViewport(canvasSize(), true).x;
         if (std::exchange(compare_.leftActive, left) != left) syncButtons();
@@ -428,18 +524,16 @@ void App::panChanged() {
     beginViewMotion();
     if (!panHeld() || liveResize_) {
         viewportChanged();
-        if (firstPan && !reading() && !liveResize_) UpdateWindow(canvasWindow());
         return;
     }
     // Clamp every input delta, but plan crops and redraw only once per display interval.
     if (firstPan || panInterval_ == Clock::duration::zero()) {
         ensureFrameTimer();
-        panInterval_ = refreshInterval(window);
+        panInterval_ = refreshInterval(window, renderer_->transparent(), canvasSize());
     }
     const auto now = Clock::now();
     if (firstPan || now >= nextPanFrame_) {
         presentPanFrame(now);
-        if (firstPan) UpdateWindow(canvasWindow());
     } else if (!std::exchange(panPending_, true) && InSendMessage()) {
         PostMessageW(window, WM_NULL, 0, 0); // Wake GetMessage for synchronous input.
     }

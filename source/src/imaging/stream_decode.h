@@ -24,6 +24,11 @@ struct IppViewPngTiming {
     int64_t scanline_ticks, filter_ticks, color_ticks, linear_ticks, cache_ticks;
 };
 
+struct JpegRead;
+struct PngRowIndex;
+struct PngIndexLayout;
+void ippview_release_jpeg_detail(struct JpegRead* reader);
+
 struct IppViewStreamImage {
     unsigned width;
     unsigned height;
@@ -44,10 +49,12 @@ struct IppViewStreamImage {
     void (*png_read_orientation)(struct IppViewStreamImage*, const uint8_t*, size_t, unsigned, unsigned);
     int jpeg_quarter_preview;
     int jpeg_quick_only;
+    int jpeg_allow_first_scan;
     int jpeg_direct_preview;
     int jpeg_mapped_color;
     int jpeg_thumbnail;
     int jpeg_progressive;
+    struct JpegRead** jpeg_detail;
     unsigned jpeg_full_limit;
     // The caller owns both the decode lock and the delete-on-close scratch file.
     int (*lock_large)(void*);
@@ -65,6 +72,8 @@ struct IppViewStreamImage {
     uint8_t* (*target_row)(void*, unsigned, size_t);
     void (*store_row)(void*, unsigned, const uint8_t*, size_t);
     int (*load_row)(void*, unsigned, unsigned, unsigned, uint8_t*);
+    struct PngRowIndex* (*png_begin_index)(void*, const struct PngIndexLayout*);
+    void (*png_discard_index)(void*);
 };
 
 struct IppViewStreamRegion {

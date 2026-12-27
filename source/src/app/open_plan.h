@@ -47,6 +47,7 @@ enum class QuickFallback { KeepFirstFrame, HideFirstFrame, UseQuickImage };
 // The caller checks the file on disk only when full decoding failed.
 [[nodiscard]] inline QuickFallback quickFallback(const DecodedPreview& full, const Image& quick,
                                                   bool sourceUnchanged) {
+    if (!full.pixels && quick.progressiveJpegPreview) return QuickFallback::HideFirstFrame;
     if (!full.pixels && sourceUnchanged) return QuickFallback::UseQuickImage;
     if (quick.fileBytes != full.image.fileBytes || quick.modified != full.image.modified)
         return QuickFallback::HideFirstFrame;

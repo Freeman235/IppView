@@ -57,6 +57,9 @@ void App::checkSmoke() {
             fprintf(report, "%sExceptions=%llu\n%sAllocationFailures=%llu\n%sNotificationFailures=%llu\n",
                     name, status.exceptions, name, status.allocationFailures, name, status.notificationFailures);
         };
+        fprintf(report, "cpuLogicalProcessors=%lu\ncpuJobRate=%lu\ncpuJobError=%lu\ncpuSingleProcessor=%d\ncpuAllowedProcessors=%lu\n",
+                cpuBudget_.processors, cpuBudget_.rate, cpuBudget_.error,
+                cpuBudget_.allowed == 1, cpuBudget_.allowed);
         reportWorker("previewWorker", images_);
         reportWorker("quickWorker", quickImages_);
         reportWorker("detailWorker", details_);

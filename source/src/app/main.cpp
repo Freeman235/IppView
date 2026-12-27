@@ -41,14 +41,15 @@ bool registerWindows(HINSTANCE instance) {
            add(canvasClass, App::canvasProc, CS_DBLCLKS, IDC_ARROW) &&
            add(firstFrameClass, App::firstFrameProc, 0, IDC_ARROW) &&
            add(toolbarClass, App::toolbarProc, 0, IDC_ARROW) &&
+           add(borderlessScrollClass, App::borderlessScrollProc, CS_DBLCLKS, IDC_HAND) &&
            add(borderlessTitleClass, App::borderlessTitleProc, CS_DBLCLKS, IDC_SIZEALL);
 }
 
-int runViewer(HINSTANCE instance, int show, LaunchOptions options) {
+int runViewer(HINSTANCE instance, int show, LaunchOptions options, ViewerCpuBudget budget) {
     auto& paths = options.paths;
     const bool diagnostics = !options.smoke.report.empty();
     App app(options.graphics, options.jpegQuarterPreview, options.archivePreRender);
-    app.prepareStartup(paths.size() == 1 && !isArchivePath(paths.front()), diagnostics);
+    app.prepareStartup(paths.size() == 1 && !isArchivePath(paths.front()), diagnostics, std::move(budget));
 
     struct BufferScope {
         HRESULT result = BufferedPaintInit();
@@ -70,15 +71,22 @@ int runViewer(HINSTANCE instance, int show, LaunchOptions options) {
     }
     const int initialShow = diagnostics ? SW_SHOWNOACTIVATE :
                             options.smoke.fourK ? show : app.restoreViewerPlacement(show);
+    const bool showClient = initialShow != SW_HIDE && initialShow != SW_SHOWMINIMIZED &&
+                            initialShow != SW_SHOWMINNOACTIVE && initialShow != SW_MINIMIZE;
     // A file launch may finish decoding while DWM is still scaling the opening window.
-    if (!paths.empty() && initialShow != SW_HIDE && initialShow != SW_SHOWMINIMIZED &&
-        initialShow != SW_SHOWMINNOACTIVE && initialShow != SW_MINIMIZE &&
-        SetTimer(window, startupTransitionTimer, 400, nullptr)) {
+    if (!paths.empty() && showClient && SetTimer(window, startupTransitionTimer, 400, nullptr)) {
         const BOOL disabled = TRUE;
         if (FAILED(DwmSetWindowAttribute(window, DWMWA_TRANSITIONS_FORCEDISABLED, &disabled, sizeof(disabled))))
             KillTimer(window, startupTransitionTimer);
     }
-    ShowWindow(window, initialShow);
+    if (paths.empty() && showClient && initialShow != SW_FORCEMINIMIZE) {
+        // The canvas clips its child buttons. Finish their first paints along
+        // with the empty-state text before revealing the window or warming graphics.
+        HIGHCONTRASTW contrast{sizeof(contrast)};
+        const bool highContrast = SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(contrast), &contrast, 0) &&
+                                  (contrast.dwFlags & HCF_HIGHCONTRASTON);
+        showPreparedToolWindow(window, highContrast, nullptr, initialShow);
+    } else ShowWindow(window, initialShow);
     if (diagnostics) app.startSmoke(std::move(options.smoke), paths);
     else {
         if (options.smoke.fourK) app.sizeSmokeCanvas();
@@ -90,14 +98,19 @@ int runViewer(HINSTANCE instance, int show, LaunchOptions options) {
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
-    struct ComScope {
-        HRESULT result = OleInitialize(nullptr);
-        ~ComScope() { if (SUCCEEDED(result)) OleUninitialize(); }
-    } com;
     int count{};
     std::unique_ptr<wchar_t*, decltype(&LocalFree)> arguments(
         CommandLineToArgvW(GetCommandLineW(), &count), LocalFree);
     if (!arguments || count < 1) return 2;
+    const std::wstring_view command = count > 1 ? arguments.get()[1] : L"";
+    const bool utility = command.starts_with(L"--ippview-") || command.starts_with(L"--register-") ||
+        command.starts_with(L"--unregister-") || command.starts_with(installedFormatsOption) ||
+        command == L"--windows-default-apps" || command.starts_with(L"--probe=");
+    auto budget = utility ? ViewerCpuBudget{} : limitViewerCpu();
+    struct ComScope {
+        HRESULT result = OleInitialize(nullptr);
+        ~ComScope() { if (SUCCEEDED(result)) OleUninitialize(); }
+    } com;
     if (count == 2) {
         if (const auto result = portableUpdateCommand(arguments.get()[1])) return *result;
     }
@@ -109,5 +122,5 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     arguments.reset();
     if (!options.probe.report.empty())
         return options.paths.size() == 1 && options.validProbe ? probe(options.paths.front(), options.probe) : 2;
-    return runViewer(instance, show, std::move(options));
+    return runViewer(instance, show, std::move(options), std::move(budget));
 }

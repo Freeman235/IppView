@@ -18,13 +18,13 @@ constexpr std::array galleryBottomLeft{ToggleThumbnails, SlideShow, ImageInfo};
 void App::updateFrameCorners() {
     if (usesLegacyWindowChrome()) {
         const bool custom = usesCompactFrame();
-        setChromeNonClientRendering(window, !custom);
+        setChromeNonClientRendering(window, !custom && !borderless_);
         if (custom) setCompactChromeCorners(window, true, darkMode_ ? ui::darkWindowOutline : ui::lightWindowOutline, colors_.chrome);
-        else setChromeWindowCorners(window, !fullscreen_, CornerTarget::Viewer);
+        else setChromeWindowCorners(window, !fullscreen_ && !borderless_, CornerTarget::Viewer);
         RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME);
         return;
     }
-    setChromeWindowCorners(window, !fullscreen_, CornerTarget::Viewer);
+    setChromeWindowCorners(window, !fullscreen_ && !borderless_, CornerTarget::Viewer);
     const COLORREF border = borderless_ ? DWMWA_COLOR_NONE : DWMWA_COLOR_DEFAULT;
     DwmSetWindowAttribute(window, DWMWA_BORDER_COLOR, &border, sizeof(border));
 }
@@ -76,6 +76,7 @@ void App::layoutCaption(int proposedWidth) {
     place(captionMore_, gallery ? x : controlsLeft - pinWidth - dip(8), gallery ? galleryWidth : pinWidth);
     for (size_t i = 0; i < captionButtons_.size(); ++i)
         place(captionButtons_[i], controlsLeft + static_cast<int>(i) * systemWidth, systemWidth);
+    if (roundedDragCanvasSize_) return;
     placeChromeControls(window, captionLayout_, !paintsResizeChrome());
     if (!liveResize_) SetWindowTextW(captionButtons_[1], IsZoomed(window) ? tr(L"还原窗口") : tr(captionNames[1]));
     client.bottom = captionHeight_;
@@ -188,6 +189,30 @@ void App::updateThumbnailStrip() {
     thumbnailStrip_->update(index_, prefs_.autoExif, prefs_.embeddedIcc, ready, current);
 }
 
+void App::scaleWithWindow(Point before, Point after) {
+    if (!resizingToPicture_ && !fullscreen_ &&
+        (borderless_ ? !frameLocked_ : prefs_.zoomWithWindow) && hasImage() && !compareActive() &&
+        (view_.mode == ZoomMode::Actual || view_.mode == ZoomMode::Manual) &&
+        before.x > 0 && before.y > 0 && after.x > 0 && after.y > 0 &&
+        (before.x != after.x || before.y != after.y)) {
+        if (liveResize_ && !resizeZoomStart_) resizeZoomStart_.emplace(before, view_);
+        const auto [initialSize, initialView] = resizeZoomStart_.value_or(std::pair{before, view_});
+        const auto picture = initialView.orientedSize(imageSize());
+        const auto fit = [&](Point area) {
+            const float x = area.x / picture.x, y = area.y / picture.y;
+            return borderless_ ? std::max(x, y) : std::min(x, y);
+        };
+        const float beforeFit = fit(initialSize);
+        const float afterFit = fit(after);
+        const float original = initialView.scale(initialSize, imageSize());
+        const float next = std::clamp(original * (afterFit / beforeFit),
+                                      std::min(View::minManualScale, original), std::max(View::maxManualScale, original));
+        view_.mode = next == original ? initialView.mode : ZoomMode::Manual;
+        view_.manualScale = next;
+        view_.pan = {initialView.pan.x * next / original, initialView.pan.y * next / original};
+    }
+}
+
 void App::layout(bool resizeWindow) {
     if (!canvas) return;
     RECT rc{};
@@ -209,28 +234,13 @@ void App::layout(bool resizeWindow) {
     const int canvasWidth = width - dockWidth;
     const int canvasHeight = std::max(0, canvasBottom - captionHeight_);
     SetWindowPos(canvas, nullptr, 0, captionHeight_, canvasWidth, canvasHeight,
-                 SWP_NOZORDER | SWP_NOACTIVATE | (renderer_ && renderer_->composed() ? 0 : SWP_NOCOPYBITS));
+                 SWP_NOZORDER | SWP_NOACTIVATE | (borderless_ || (renderer_ && renderer_->composed()) ? 0 : SWP_NOCOPYBITS));
     const Point after = canvasSize();
     if (visionCropStart_ && (before.x != after.x || before.y != after.y)) cancelVisionCrop();
     view_.readingDpi = dpi_;
     if (readingTarget_ && (before.x != after.x || before.y != after.y)) stopReadingScroll();
-    if (resizeWindow && prefs_.zoomWithWindow && !fullscreen_ && hasImage() && !compareActive() &&
-        (view_.mode == ZoomMode::Actual || view_.mode == ZoomMode::Manual) &&
-        before.x > 0 && before.y > 0 && after.x > 0 && after.y > 0 &&
-        (before.x != after.x || before.y != after.y)) {
-        if (liveResize_ && !resizeZoomStart_) resizeZoomStart_.emplace(before, view_);
-        const auto [initialSize, initialView] = resizeZoomStart_.value_or(std::pair{before, view_});
-        const auto picture = initialView.orientedSize(imageSize());
-        const float beforeFit = std::min(initialSize.x / picture.x, initialSize.y / picture.y);
-        const float afterFit = std::min(after.x / picture.x, after.y / picture.y);
-        const float original = initialView.scale(initialSize, imageSize());
-        const float next = std::clamp(original * (afterFit / beforeFit),
-                                      std::min(View::minManualScale, original), std::max(View::maxManualScale, original));
-        view_.mode = next == original ? initialView.mode : ZoomMode::Manual;
-        view_.manualScale = next;
-        view_.pan = {initialView.pan.x * next / original, initialView.pan.y * next / original};
-    }
-    layoutCanvasActions();
+    if (resizeWindow) scaleWithWindow(before, after);
+    if (!sizingFrame_ || !hasImage()) layoutCanvasActions();
     if (cachedPngSource_) {
         const auto target = pixelBounds(view_.bounds(canvasSize(),
             {static_cast<float>(cachedPngSource_->width), static_cast<float>(cachedPngSource_->height)}));
@@ -344,6 +354,7 @@ void App::layoutToolbar(int width, int height) {
         const auto& [control, x, span, show] = positions[i];
         bottomLayout_[i] = {control, {x, y, x + span, y + tool}, show};
     }
+    if (roundedDragCanvasSize_) return;
     placeChromeControls(bar_, bottomLayout_, !paintsResizeChrome());
     if (zoomInput_ && IsWindowVisible(zoomInput_)) {
         if (IsRectEmpty(&zoomLabel_)) closeZoomInput(false, true);
@@ -356,85 +367,86 @@ void App::layoutToolbar(int width, int height) {
 }
 
 bool App::presentRoundedDrag(const RECT& bounds) {
-    if (!paintsResizeChrome() || !preferredCornerDiameter(CornerTarget::Viewer) || IsZoomed(window) ||
-        (hasImage() && roundedDragCanvas_.bgra.empty())) return false;
+    if (!liveResize_ || !sizingFrame_ || dragFallback_) return false;
+    if (!usesCompactFrame() || IsZoomed(window) || overlayToolbar() ||
+        ocrPane_.active() || IsWindowVisible(liveVideo_) || compareActive() || inWebtoon() ||
+        (animationBar_ && animationBar_->canvasBounds()) || (thumbnailStripVisible() && !prefs_.pinThumbnails) ||
+        (hasImage() && (!renderer_ || renderer_->floatOutput() || renderer_->transparent()))) return false;
+
     const int width = bounds.right - bounds.left, height = bounds.bottom - bounds.top;
     if (width <= 2 || height <= 2 || static_cast<std::uint64_t>(width) * height * 4 > 72ull * 1024 * 1024 ||
         !roundedDragFrame_.resize(nullptr, width, height)) return false;
 
-    HDC dc = roundedDragFrame_.dc;
-    fillChrome(dc, {0, 0, width, height}, colors_.chrome);
     const int contentWidth = width - 2;
     const int toolbarHeight = std::min(height - 2, ui::evenPixels(ui::bottomBarHeight, windowDpi(window)));
     const int toolbarTop = height - 1 - toolbarHeight;
-    const bool pinnedStrip = thumbnailStrip_ && thumbnailStrip_->visible() && prefs_.pinThumbnails;
+    const bool pinnedStrip = thumbnailStrip_ && thumbnailStripVisible() && prefs_.pinThumbnails;
     const int stripTop = pinnedStrip ? std::max(1 + captionHeight_, toolbarTop - dip(ui::stripHeight)) : toolbarTop;
     const RECT canvasBox{1, 1 + captionHeight_, width - 1, stripTop};
-    fillChrome(dc, canvasBox, colors_.canvas);
-    const auto& pixels = roundedDragCanvas_;
-    if (!hasImage() && !IsRectEmpty(&canvasBox)) {
-        if (const int saved = SaveDC(dc)) {
-            IntersectClipRect(dc, canvasBox.left, canvasBox.top, canvasBox.right, canvasBox.bottom);
-            OffsetViewportOrgEx(dc, canvasBox.left, canvasBox.top, nullptr);
-            const RECT area{0, 0, contentWidth, canvasBox.bottom - canvasBox.top};
-            paintCanvasFallback(dc, area);
-            for (const auto& [button, box, visible] : canvasActions(area))
-                if (button && visible) paintButton(button, dc, box);
+    if (IsRectEmpty(&canvasBox)) return false;
+
+    HDC dc = roundedDragFrame_.dc;
+    const int saved = SaveDC(dc);
+    if (!saved) return false;
+    roundedDragCanvasSize_.reset();
+    const Point previous = canvasSize();
+    const View previousView = view_;
+    const Point target{static_cast<float>(contentWidth), static_cast<float>(canvasBox.bottom - canvasBox.top)};
+    roundedDragCanvasSize_ = target;
+    layoutCaption(contentWidth);
+    if (hasImage()) {
+        scaleWithWindow(previous, target);
+        view_.clamp(target, imageSize());
+        GdiFlush();
+        const UINT stride = static_cast<UINT>(roundedDragFrame_.width);
+        const auto offset = static_cast<size_t>(canvasBox.top) * stride + canvasBox.left;
+        if (!drawCanvas({}, {roundedDragFrame_.pixels + offset * 4, stride, static_cast<UINT>(contentWidth),
+                             static_cast<UINT>(canvasBox.bottom - canvasBox.top)})) {
+            view_ = previousView;
+            roundedDragCanvasSize_.reset();
             RestoreDC(dc, saved);
+            return false;
         }
-    } else if (!pixels.bgra.empty() && !IsRectEmpty(&canvasBox)) {
-        BITMAPINFO format{};
-        format.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-        format.bmiHeader.biWidth = static_cast<LONG>(pixels.width);
-        format.bmiHeader.biHeight = -static_cast<LONG>(pixels.height);
-        format.bmiHeader.biPlanes = 1;
-        format.bmiHeader.biBitCount = 32;
-        const auto heightInside = canvasBox.bottom - canvasBox.top;
-        const Point before{static_cast<float>(pixels.width), static_cast<float>(pixels.height)};
-        const Point after{static_cast<float>(contentWidth), static_cast<float>(heightInside)};
-        const Rect original = view_.bounds(before, imageSize());
-        const Rect target = view_.bounds(after, imageSize());
-        const double scale = hasImage() && original.width() > 0 && target.width() > 0 ?
-            target.width() / original.width() : std::min(after.x / before.x, after.y / before.y);
-        const int drawWidth = std::max(1, static_cast<int>(std::lround(scale * pixels.width)));
-        const int drawHeight = std::max(1, static_cast<int>(std::lround(scale * pixels.height)));
-        const int x = canvasBox.left + static_cast<int>(std::lround(target.left - scale * original.left));
-        const int y = canvasBox.top + static_cast<int>(std::lround(target.top - scale * original.top));
-        const int saved = SaveDC(dc);
-        if (saved) IntersectClipRect(dc, canvasBox.left, canvasBox.top, canvasBox.right, canvasBox.bottom);
-        SetStretchBltMode(dc, prefs_.pixels ? COLORONCOLOR : HALFTONE);
-        SetBrushOrgEx(dc, 0, 0, nullptr);
-        if (saved) {
-            StretchDIBits(dc, x, y, drawWidth, drawHeight, 0, 0, pixels.width, pixels.height,
-                          pixels.bgra.data(), &format, DIB_RGB_COLORS, SRCCOPY);
-            RestoreDC(dc, saved);
-        }
+    } else {
+        OffsetViewportOrgEx(dc, canvasBox.left, canvasBox.top, nullptr);
+        const RECT area{0, 0, contentWidth, canvasBox.bottom - canvasBox.top};
+        paintCanvasFallback(dc, area);
+        for (const auto& [button, box, visible] : canvasActions(area))
+            if (button && visible) paintButton(button, dc, box);
+        OffsetViewportOrgEx(dc, -canvasBox.left, -canvasBox.top, nullptr);
     }
     if (pinnedStrip) thumbnailStrip_->paintPinned(dc, {1, stripTop, width - 1, toolbarTop});
-    layoutCaption(contentWidth);
     OffsetViewportOrgEx(dc, 1, 1, nullptr);
     paintCaption(dc, contentWidth);
     OffsetViewportOrgEx(dc, 0, toolbarTop - 1, nullptr);
     layoutToolbar(contentWidth, toolbarHeight);
     paintChrome(dc, RECT{0, 0, contentWidth, toolbarHeight});
     SetViewportOrgEx(dc, 0, 0, nullptr);
-    SetDCBrushColor(dc, darkMode_ ? ui::darkWindowOutline : ui::lightWindowOutline);
+    const auto outline = darkMode_ ? ui::darkWindowOutline : ui::lightWindowOutline;
+    SetDCBrushColor(dc, outline);
     const RECT outer{0, 0, width, height};
     FrameRect(dc, &outer, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
-    const bool wasLayered = roundedDragActive_;
+    RestoreDC(dc, saved);
+
     submittingRoundedDrag_ = true;
-    roundedDragActive_ = presentLayeredChromeResize(window, dc, roundedDragFrame_.pixels,
-                                                    roundedDragFrame_.width, bounds);
-    if (roundedDragActive_ && !wasLayered) {
+    const bool presented = presentLayeredChromeResize(window, dc, roundedDragFrame_.pixels,
+                                                      roundedDragFrame_.width, bounds, outline);
+    if (presented && !roundedDragActive_) {
+        roundedDragActive_ = true;
         dragToolbarVisible_ = IsWindowVisible(bar_) != FALSE;
+        placeChromeControls(window, captionLayout_, false);
         ShowWindow(canvas, SW_HIDE);
         if (dragToolbarVisible_) ShowWindow(bar_, SW_HIDE);
-    } else if (!roundedDragActive_ && wasLayered) {
-        ShowWindow(canvas, SW_SHOWNA);
-        if (dragToolbarVisible_) ShowWindow(bar_, SW_SHOWNA);
+        if (renderer_ && renderer_->composed()) renderer_->hidePresentation();
     }
     submittingRoundedDrag_ = false;
-    return roundedDragActive_;
+    if (presented && sizingFrame_) {
+        syncNavigator();
+        layoutReadingHint();
+    }
+    view_ = previousView;
+    if (!presented) roundedDragCanvasSize_.reset();
+    return presented;
 }
 
 void App::layoutResizeChrome() {
@@ -450,7 +462,8 @@ void App::layoutResizeChrome() {
     }
 }
 
-void App::refresh(UINT detailDelay) {
+void App::refresh(UINT detailDelay, bool repaintButtons) {
+    if (!resizingToPicture_) frameZoom_.reset();
     wheelZoom_.reset();
     if (inWebtoon()) {
         syncWebtoonGeometry();
@@ -461,6 +474,7 @@ void App::refresh(UINT detailDelay) {
     invalidateBar();
     invalidateCanvas();
     if (firstFramePixels_) InvalidateRect(firstFrame_, nullptr, FALSE);
+    if (!repaintButtons) return;
     for (HWND button : buttons_) {
         if (button) InvalidateRect(button, nullptr, FALSE);
     }
@@ -541,29 +555,28 @@ void App::toggleFullscreen() {
 
 void App::toggleBorderless() {
     releaseReadingScrollbar();
-    if (isReadingButton(GetFocus())) SetFocus(canvasWindow());
+    if (isReadingButton(GetFocus()) || GetParent(GetFocus()) == bottomGrip_) SetFocus(canvasWindow());
     if (prefs_.readingTools == ReadingToolsMode::Timed) readingDirectAt_ = GetTickCount64();
     if (fullscreen_) toggleFullscreen();
     hideOverlayToolbar();
     if (borderless_) {
         borderless_ = false;
+        frameLocked_ = false;
+        SetWindowTextW(GetDlgItem(bottomGrip_, frameLockButton), tr(L"锁定"));
         stopWindowDrag();
         hideBorderlessTitle();
+        updateBorderlessScroll();
         restoreWindow();
     } else {
         saveWindowState();
         borderless_ = true;
-        SetWindowLongPtrW(window, GWL_STYLE, savedStyle_ & ~WS_CAPTION);
-        MONITORINFO monitor{sizeof(MONITORINFO)};
-        if (IsZoomed(window) && GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &monitor)) {
-            const auto& area = monitor.rcWork;
-            SetWindowPos(window, nullptr, area.left, area.top, area.right - area.left, area.bottom - area.top,
-                         SWP_NOZORDER | SWP_FRAMECHANGED);
-        } else {
-            SetWindowPos(window, nullptr, 0, 0, 0, 0,
-                         SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_FRAMECHANGED);
-        }
+        borderlessFit_ = canvasSize();
+        if (IsZoomed(window) && hasImage() && !inWebtoon() && !compareActive()) ShowWindow(window, SW_RESTORE);
+        SetWindowLongPtrW(window, GWL_STYLE, GetWindowLongPtrW(window, GWL_STYLE) & ~WS_CAPTION);
+        SetWindowPos(window, nullptr, 0, 0, 0, 0,
+                     SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_FRAMECHANGED);
         if (!reading() && !compareActive()) view_.setMode(ZoomMode::Cover, canvasSize(), imageSize());
+        fitBorderlessFrame();
     }
     syncCanvasComposition();
     updateFrameCorners();
@@ -578,50 +591,133 @@ void App::syncBorderlessText() {
     for (const auto title : {outsideTitle_, insideTitle_}) {
         if (!title) continue;
         SetWindowTextW(title, name.c_str());
-        InvalidateRect(title, nullptr, FALSE);
     }
+    invalidateBorderlessTitle();
 }
 
-void App::updateBorderlessTitle() {
-    if (!outsideTitle_ || !insideTitle_) return;
-    if (!borderless_ || IsIconic(window) || !IsWindowVisible(window) || !titleOpacity_) {
-        ShowWindow(outsideTitle_, SW_HIDE);
-        ShowWindow(insideTitle_, SW_HIDE);
+void App::invalidateBorderlessTitle() {
+    if (presentedTitle_ && !titlePaintQueued_)
+        titlePaintQueued_ = PostMessageW(window, titlePaintReady, 0, 0) != FALSE;
+}
+
+bool App::presentBorderlessTitle(HWND title, BYTE alpha, bool repaint, bool above) {
+    RECT rc{};
+    if (!GetClientRect(title, &rc) || IsRectEmpty(&rc)) return false;
+    SIZE size{rc.right, rc.bottom};
+    auto& surface = titleSurface_;
+    if (repaint || presentedTitle_ != title || presentedTitleAbove_ != above ||
+        surface.width != size.cx || surface.height != size.cy) {
+        if (!surface.resize(size)) return false;
+        paintBorderlessTitle(title, surface.dc);
+        // Native buttons keep hit testing and focus. Compose their hover and press states before
+        // applying the corner mask so the first and last button cannot square off the strip.
+        for (HWND child = GetWindow(title, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT)) {
+            RECT box{};
+            if (!(GetWindowLongPtrW(child, GWL_STYLE) & WS_VISIBLE) || !GetWindowRect(child, &box)) continue;
+            MapWindowPoints(HWND_DESKTOP, title, reinterpret_cast<POINT*>(&box), 2);
+            SetViewportOrgEx(surface.dc, box.left, box.top, nullptr);
+            paintButton(child, surface.dc, {0, 0, box.right - box.left, box.bottom - box.top});
+            SetViewportOrgEx(surface.dc, 0, 0, nullptr);
+        }
+        const auto target = title == bottomGrip_ ? CornerTarget::ReadingTools : CornerTarget::BorderlessTitle;
+        const int diameter = std::min<int>(dip(preferredCornerDiameter(target)), std::min(size.cx, size.cy));
+        prepareLayeredFrame(surface.pixels, surface.width, size, diameter, CLR_INVALID,
+                            above ? FrameCorners::TopOnly : FrameCorners::All);
+    } else if (presentedTitleAlpha_ == alpha) return true;
+
+    POINT source{};
+    BLENDFUNCTION blend{AC_SRC_OVER, 0, alpha, AC_SRC_ALPHA};
+    if (!UpdateLayeredWindow(title, nullptr, nullptr, &size, surface.dc, &source, 0, &blend, ULW_ALPHA)) {
+        presentedTitle_ = nullptr;
+        return false;
+    }
+    presentedTitle_ = title;
+    presentedTitleAbove_ = above;
+    presentedTitleAlpha_ = alpha;
+    return true;
+}
+
+App::TitleLayout App::borderlessTitleLayout(POINT origin, bool bottom) const {
+    const auto picture = borderlessPicture();
+    const int height = dip(borderlessTitleHeightDip);
+    const auto size = canvasSize();
+    const int width = std::min<int>(static_cast<int>(size.x),
+        bottom ? std::clamp(static_cast<int>(picture.width()) - dip(16), dip(196), dip(324)) : std::max(dip(96), static_cast<int>(picture.width())));
+    const int x = std::clamp(static_cast<int>((picture.left + picture.right - width) / 2),
+                             0, std::max(0, static_cast<int>(size.x) - width));
+    MONITORINFO monitor{sizeof(MONITORINFO)};
+    const bool above = !bottom && prefs_.borderlessTitle == BorderlessTitleMode::Above &&
+        GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &monitor) &&
+        origin.y + picture.top - height >= monitor.rcWork.top;
+    int y = static_cast<int>(picture.top) - (above ? height : 0);
+    if (bottom) {
+        y = static_cast<int>(picture.bottom) - height - dip(8);
+        if (animationBar_) {
+            const auto bar = animationBar_->canvasBounds();
+            if (bar && bar->bottom > y && bar->top < y + height && bar->right > x && bar->left < x + width)
+                y = static_cast<int>(bar->top) - height - dip(4);
+        }
+    }
+    if (!above) y = std::clamp(y, 0, std::max(0, static_cast<int>(size.y) - height));
+    return {{origin.x + x, origin.y + y, origin.x + x + width, origin.y + y + height}, above};
+}
+
+bool App::setTitleTimer(UINT period) {
+    if (titleTimerPeriod_ == period) return true;
+    if (!period) KillTimer(window, titleTimer);
+    else if (!SetTimer(window, titleTimer, period, nullptr)) return false;
+    titleTimerPeriod_ = period;
+    return true;
+}
+
+void App::updateBorderlessTitle(bool repaint) {
+    if (!outsideTitle_ || !insideTitle_ || !bottomGrip_) return;
+    const bool available = borderless_ && !IsIconic(window) && IsWindowVisible(window);
+    const bool visible = available && titleOpacity_;
+    POINT origin{};
+    const bool watch = available && !titleRevealed_ && !titleOpacity_ &&
+        prefs_.borderlessTitle == BorderlessTitleMode::Above && GetActiveWindow() == window;
+    if (visible || watch) ClientToScreen(window, &origin);
+    const auto [target, above] = visible || watch ? borderlessTitleLayout(origin, visible && revealBottom_) : TitleLayout{};
+    const bool popup = revealBottom_ || above || (renderer_ && renderer_->transparent());
+    const HWND title = !visible ? nullptr : revealBottom_ ? bottomGrip_ : popup ? outsideTitle_ : insideTitle_;
+    for (HWND other : {outsideTitle_, insideTitle_, bottomGrip_})
+        if (other != title && IsWindowVisible(other)) ShowWindow(other, SW_HIDE);
+    if (!title) {
+        presentedTitle_ = nullptr;
+        // Let the canvas handle the parts of the strip inside its client area.
+        if (!titleRevealed_) setTitleTimer(watch && above && target.top < origin.y ? 125 : 0);
         return;
     }
-    RECT frame{};
-    GetWindowRect(window, &frame);
-    const int height = dip(32);
-    MONITORINFO monitor{sizeof(MONITORINFO)};
-    const bool above = prefs_.borderlessTitle == BorderlessTitleMode::Above &&
-        GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &monitor) &&
-        frame.top - height >= monitor.rcWork.top;
-    const bool popup = above || (renderer_ && renderer_->transparent());
-    const HWND title = popup ? outsideTitle_ : insideTitle_;
-    const HWND other = popup ? insideTitle_ : outsideTitle_;
-    const unsigned fullOpacity = above || highContrast_ ? 255 : 218;
+
+    if (revealBottom_) {
+        const bool rotate = !inWebtoon() && !compareActive() && pictureSource().canTransform(readingLocked_);
+        for (const auto id : {RotateLeft, RotateRight}) {
+            const auto control = GetDlgItem(title, id);
+            if (!!IsWindowEnabled(control) != rotate) EnableWindow(control, rotate);
+        }
+    }
+    const unsigned fullOpacity = highContrast_ ? 255 : 218;
     const auto opacity = static_cast<BYTE>(std::max(1u, (titleOpacity_ * fullOpacity + 127) / 255));
-    SetLayeredWindowAttributes(title, 0, opacity, LWA_ALPHA);
-    const RECT target = above ? RECT{frame.left, frame.top - height, frame.right, frame.top} :
-                                RECT{frame.left, frame.top, frame.right, frame.top + height};
     RECT current{};
     GetWindowRect(title, &current);
-    if (!IsWindowVisible(title) || !EqualRect(&target, &current)) {
-        SetWindowPos(title, HWND_TOP, popup ? target.left : 0, popup ? target.top : 0,
-                     target.right - target.left, height, SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW);
-    }
-    if (IsWindowVisible(other)) ShowWindow(other, SW_HIDE);
+    const bool showing = !IsWindowVisible(title);
+    if (showing || !EqualRect(&target, &current))
+        SetWindowPos(title, HWND_TOP, popup ? target.left : target.left - origin.x, popup ? target.top : target.top - origin.y,
+                     target.right - target.left, target.bottom - target.top, SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOREDRAW);
+    if (presentBorderlessTitle(title, opacity, repaint || showing, above) && showing)
+        ShowWindow(title, SW_SHOWNOACTIVATE);
 }
 
-void App::revealBorderlessTitle() {
-    if (!borderless_) return;
+void App::revealBorderlessTitle(bool bottom) {
+    if (!borderless_ || (bottom && !prefs_.showBorderlessBottomBar)) return;
     lastTitleHover_ = GetTickCount64();
+    if (std::exchange(revealBottom_, bottom) != bottom && titleOpacity_) updateBorderlessTitle();
     setTitleTarget(true, lastTitleHover_);
 }
 
 void App::hideBorderlessTitle() {
-    KillTimer(window, titleTimer);
-    titleRevealed_ = false;
+    titleRevealed_ = revealBottom_ = false;
     titleOpacity_ = 0;
     updateBorderlessTitle();
 }
@@ -629,55 +725,82 @@ void App::hideBorderlessTitle() {
 void App::setTitleTarget(bool visible, ULONGLONG now) {
     if (std::exchange(titleRevealed_, visible) == visible) return;
     const BYTE target = visible ? 255 : 0;
-    if (!highContrast_ && titleOpacity_ != target && SetTimer(window, titleTimer, 16, nullptr)) {
+    if (!highContrast_ && titleOpacity_ != target && setTitleTimer(16)) {
         titleFadeFrom_ = titleOpacity_;
         titleFadeAt_ = now;
         return;
     }
     titleOpacity_ = target;
     updateBorderlessTitle();
-    if (visible) SetTimer(window, titleTimer, 90, nullptr);
-    else KillTimer(window, titleTimer);
+    if (visible) setTitleTimer(90);
+}
+
+bool App::overOutsideTitle(POINT cursor) const {
+    if (!borderless_ || prefs_.borderlessTitle != BorderlessTitleMode::Above || menuLoop_ || liveResize_) return false;
+    POINT origin{};
+    if (!ClientToScreen(window, &origin) || cursor.y >= origin.y || cursor.y < origin.y - dip(borderlessTitleHeightDip))
+        return false;
+    if (GetCapture() || GetActiveWindow() != window || !IsWindowEnabled(window) ||
+        IsIconic(window) || !IsWindowVisible(window)) return false;
+    if (!smokeTitlePointer_ && (GetForegroundWindow() != window ||
+        ((GetAsyncKeyState(VK_LBUTTON) | GetAsyncKeyState(VK_RBUTTON)) & 0x8000))) return false;
+    const auto [bounds, above] = borderlessTitleLayout(origin, false);
+    if (!above || !PtInRect(&bounds, cursor)) return false;
+    // The image edge at this x must be exposed. The space above it can belong to a
+    // lower window, but a panel in front of the viewer takes precedence.
+    if (GetAncestor(WindowFromPoint({cursor.x, bounds.bottom}), GA_ROOT) != window) return false;
+    const HWND hit = GetAncestor(WindowFromPoint(cursor), GA_ROOT);
+    if (!hit || hit == GetDesktopWindow() || hit == outsideTitle_) return true;
+    struct Order { HWND viewer, hit; bool viewerFirst; } order{window, hit, false};
+    EnumWindows([](HWND hwnd, LPARAM data) -> BOOL {
+        auto& entry = *reinterpret_cast<Order*>(data);
+        if (hwnd == entry.viewer) entry.viewerFirst = true;
+        return !entry.viewerFirst && hwnd != entry.hit;
+    }, reinterpret_cast<LPARAM>(&order));
+    return order.viewerFirst;
 }
 
 void App::tickBorderlessTitle() {
-    const ULONGLONG now = GetTickCount64();
-    POINT cursor{};
-    if (GetCursorPos(&cursor)) {
-        const HWND hovered = WindowFromPoint(cursor);
-        RECT top{};
-        GetWindowRect(window, &top);
-        top.bottom = std::min(top.bottom, top.top + dip(borderlessTitleHoverDip));
-        if (windowDragOffset_ || hovered == outsideTitle_ || hovered == insideTitle_ ||
-            IsChild(outsideTitle_, hovered) || IsChild(insideTitle_, hovered) ||
-            ((hovered == canvas || hovered == window) && PtInRect(&top, cursor))) {
-            lastTitleHover_ = now;
-            setTitleTarget(true, now);
-        }
+    POINT cursor = smokeTitlePointer_.value_or(POINT{});
+    const bool haveCursor = smokeTitlePointer_ || GetCursorPos(&cursor);
+    if (!titleRevealed_ && !titleOpacity_) {
+        if (haveCursor && overOutsideTitle(cursor)) revealBorderlessTitle();
+        return;
     }
+    if (windowDragOffset_) lastTitleHover_ = GetTickCount64();
+    else if (haveCursor) {
+        const HWND hovered = WindowFromPoint(cursor);
+        if (hovered == outsideTitle_ || hovered == insideTitle_ || hovered == bottomGrip_ ||
+            IsChild(outsideTitle_, hovered) || IsChild(insideTitle_, hovered) || IsChild(bottomGrip_, hovered)) {
+            lastTitleHover_ = GetTickCount64();
+            setTitleTarget(true, lastTitleHover_);
+        } else if ((hovered == canvas || hovered == window) && ScreenToClient(window, &cursor)) {
+            hoverBorderless({static_cast<float>(cursor.x), static_cast<float>(cursor.y)});
+        } else if (overOutsideTitle(cursor)) revealBorderlessTitle();
+    }
+    // hoverBorderless can advance both timestamps. Sample after hit testing so
+    // a clock tick during the query cannot wrap the unsigned fade intervals.
+    const ULONGLONG now = GetTickCount64();
     if (now - lastTitleHover_ >= (reading() ? readingTitleDelayMs : titleHideDelayMs)) setTitleTarget(false, now);
     const int target = titleRevealed_ ? 255 : 0;
     if (titleOpacity_ == target) return;
     const BYTE opacity = highContrast_ ? static_cast<BYTE>(target) :
         overlayFadeOpacity(titleFadeFrom_, titleRevealed_, now - titleFadeAt_);
     if (std::exchange(titleOpacity_, opacity) != opacity) updateBorderlessTitle();
-    if (opacity == target) {
-        if (titleRevealed_) SetTimer(window, titleTimer, 90, nullptr);
-        else KillTimer(window, titleTimer);
-    }
-}
-
-COLORREF App::titleBackground(HWND title) const {
-    return title == insideTitle_ && !highContrast_ ? RGB(28, 28, 29) : colors_.chrome;
+    if (opacity == target && titleRevealed_) setTitleTimer(90);
 }
 
 void App::paintBorderlessTitle(HWND title, HDC dc) {
     RECT area{};
     GetClientRect(title, &area);
-    const bool onImage = title == insideTitle_ && !highContrast_;
-    const COLORREF text = onImage ? RGB(246, 246, 246) : colors_.text;
-    const COLORREF grip = onImage ? RGB(184, 184, 187) : colors_.subtle;
-    fill(dc, area, titleBackground(title));
+    const COLORREF text = colors_.text, grip = colors_.subtle;
+    fill(dc, area, colors_.chrome);
+    if (title == bottomGrip_) {
+        const int x = area.right / 2, y = area.bottom / 2;
+        const int half = std::clamp(x - 2 * static_cast<int>(area.bottom) - dip(14), dip(6), dip(32));
+        fill(dc, {x - half, y - dip(1), x + half, y + dip(1)}, grip);
+        return;
+    }
     std::wstring name(GetWindowTextLengthW(title) + 1, L'\0');
     GetWindowTextW(title, name.data(), static_cast<int>(name.size()));
     const int center = area.right / 2;
@@ -727,6 +850,7 @@ void App::updateResizeCue() {
 
 void App::startWindowDrag(POINT screen) {
     if (!borderless_ || windowDragOffset_) return;
+    frameZoom_.reset();
     RECT frame{};
     if (!GetWindowRect(window, &frame)) return;
     SetForegroundWindow(window);
@@ -735,7 +859,7 @@ void App::startWindowDrag(POINT screen) {
     if (GetCapture() != window) return;
     windowDragStart_ = screen;
     windowDragOffset_ = POINT{screen.x - frame.left, screen.y - frame.top};
-    revealBorderlessTitle();
+    revealBorderlessTitle(revealBottom_);
 }
 
 void App::moveWindowDrag(POINT screen) {
@@ -780,6 +904,7 @@ void App::restoreWindow() {
         view_ = *savedView_;
         beforeWidth_ = savedBeforeWidth_;
     }
+    if (reading() && beforeReading_ && savedView_) beforeReading_ = *savedView_;
     savedView_.reset();
     savedBeforeWidth_.reset();
 }
@@ -792,7 +917,7 @@ LRESULT App::calculateClientArea(WPARAM wp, LPARAM lp) {
     if (usesCompactFrame() && !IsZoomed(window)) {
         captionHeight_ = MulDiv(ui::captionMin, windowDpi(window), 96);
         compactChromeClient(client);
-        return 0;
+        return wp && sizingFrame_ ? WVR_REDRAW : 0;
     }
     const RECT frame = client;
     DefWindowProcW(window, WM_NCCALCSIZE, wp, lp);
@@ -810,7 +935,9 @@ LRESULT App::calculateClientArea(WPARAM wp, LPARAM lp) {
         ? systemMetricAtDpi(SM_CYCAPTION, windowDpi(window)) : 0;
     captionHeight_ = std::max(dip(ui::captionMin), static_cast<int>(client.top - top + nativeCaption));
     client.top = top;
-    return 0;
+    // Preserving pixels relative to the old client origin would translate
+    // the previous frame when the left or top edge moves.
+    return wp && sizingFrame_ ? WVR_REDRAW : 0;
 }
 
 RECT App::captionRect() const {
@@ -828,54 +955,80 @@ void App::beginResize() {
     liveResize_ = true;
     if (thumbnailStrip_) thumbnailStrip_->pauseFileRefresh(true);
     resizeZoomStart_.reset();
-    if (paintsResizeChrome() && preferredCornerDiameter(CornerTarget::Viewer) && renderer_) {
-        renderer_->requestCanvasSnapshot();
-        InvalidateRect(canvas, nullptr, FALSE);
-        UpdateWindow(canvas);
-        roundedDragCanvas_ = renderer_->takeCanvasSnapshot();
+    dragFallback_ = (GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_LAYERED) != 0;
+    resizeFocus_ = GetFocus();
+}
+
+void App::restoreResizeFrame() {
+    roundedDragCanvasSize_.reset();
+    if (renderer_) renderer_->endResize();
+    if (!std::exchange(roundedDragActive_, false)) {
+        roundedDragFrame_.clear();
+        return;
     }
-    if (paintsResizeChrome()) {
-        resizeFocus_ = GetFocus();
-        setToolHover(nullptr);
-        layoutResizeChrome();
+    submittingRoundedDrag_ = true;
+    // Leave the last complete layered frame in place until the regular
+    // child swap chain has presented the final size. Otherwise its pre-drag
+    // contents can appear at the new origin for one compositor interval.
+    layout(true);
+    if (hasImage() && renderer_) drawCanvas();
+    ShowWindow(canvas, SW_SHOWNA);
+    if (dragToolbarVisible_) ShowWindow(bar_, SW_SHOWNA);
+    layoutResizeChrome();
+    UpdateWindow(canvas);
+    GdiFlush();
+    DwmFlush();
+    endLayeredChromeResize(window);
+    // The first ordinary frame needs the button pixels too. The usual
+    // DCX_CLIPCHILDREN would leave holes until the individual WM_PAINTs.
+    RECT bounds{};
+    if (GetWindowRect(window, &bounds)) {
+        const int width = bounds.right - bounds.left, height = bounds.bottom - bounds.top;
+        if (width > 0 && height > 0 && width <= roundedDragFrame_.width && height <= roundedDragFrame_.height) {
+            if (const auto dc = GetDCEx(window, nullptr, DCX_WINDOW | DCX_CACHE)) {
+                BitBlt(dc, 0, 0, width, height, roundedDragFrame_.dc, 0, 0, SRCCOPY);
+                GdiFlush();
+                ReleaseDC(window, dc);
+            }
+        }
     }
+    roundedDragFrame_.clear();
+    submittingRoundedDrag_ = false;
+    RedrawWindow(window, nullptr, nullptr, RDW_FRAME | RDW_INVALIDATE | RDW_UPDATENOW | RDW_NOERASE | RDW_ALLCHILDREN);
+    GdiFlush();
+    onWindowPosition(0);
 }
 
 void App::endResize() {
-    const bool layered = std::exchange(roundedDragActive_, false);
-    if (layered) {
-        submittingRoundedDrag_ = true;
-        endLayeredChromeResize(window);
-        ShowWindow(canvas, SW_SHOWNA);
-        if (dragToolbarVisible_) ShowWindow(bar_, SW_SHOWNA);
-        submittingRoundedDrag_ = false;
-    }
-    roundedDragFrame_.clear();
-    roundedDragCanvas_ = {};
-    const bool paintedTogether = paintsResizeChrome();
+    if (std::exchange(smokeResizeCapture_, false) && renderer_) renderer_->takeCanvasSnapshot();
     const HWND focus = std::exchange(resizeFocus_, nullptr);
     liveResize_ = false;
-    if (paintedTogether) {
-        if (layered) layout(true);
-        layoutResizeChrome();
-        if (layered) {
-            UpdateWindow(canvas);
-            // The layered frame supplied its own outline. Repaint the non-client
-            // surround at the final bounds, even if USER32 sent no final WM_SIZE.
-            RedrawWindow(window, nullptr, nullptr,
-                         RDW_FRAME | RDW_INVALIDATE | RDW_UPDATENOW | RDW_NOERASE | RDW_NOCHILDREN);
-            GdiFlush();
-        }
-        if (IsWindowVisible(focus) && IsWindowEnabled(focus) && GetActiveWindow() == window &&
-            (!GetFocus() || GetFocus() == window)) SetFocus(focus);
-    }
+    const bool sized = std::exchange(sizingFrame_, false);
+    const bool layered = roundedDragActive_;
+    restoreResizeFrame();
+    if (layered && IsWindowVisible(focus) && IsWindowEnabled(focus) && GetActiveWindow() == window &&
+        (!GetFocus() || GetFocus() == window)) SetFocus(focus);
+    if (borderless_ && resizeZoomStart_ && !frameLocked_) borderlessFit_ = canvasSize();
     resizeZoomStart_.reset();
     if (thumbnailStrip_) thumbnailStrip_->pauseFileRefresh(false);
+    if (sized) layoutReadingHint();
     refresh();
+    if (sized) UpdateWindow(canvas);
 }
 
 void App::onSize(WPARAM sizeType) {
     if (submittingRoundedDrag_ || roundedDragActive_) return;
+    if (resizingToPicture_ && (frameZoom_ || windowDragOffset_) && !ocrDockWidth_ && sizeType != SIZE_MINIMIZED) {
+        // Hidden caption, toolbar and thumbnails need no layout for an
+        // intermediate size. A transparent frame has already sized its canvas.
+        RECT client{};
+        GetClientRect(window, &client);
+        const auto size = canvasSize();
+        if (size.x != client.right || size.y != client.bottom) {
+            SetWindowPos(canvas, nullptr, 0, 0, client.right, client.bottom, SWP_NOACTIVATE | SWP_NOZORDER);
+        }
+        return;
+    }
     if (sizeType == SIZE_MINIMIZED) {
         releasePreloadedNative();
         if (thumbnailStrip_) thumbnailStrip_->layout({}, dpi_, false, prefs_.pinThumbnails);
@@ -884,14 +1037,19 @@ void App::onSize(WPARAM sizeType) {
         hideOverlayToolbar();
         stopWindowDrag();
         hideBorderlessTitle();
+        updateBorderlessScroll();
         KillTimer(window, playbackTimer);
     } else {
+        if (liveResize_ && !borderless_ && !fullscreen_) sizingFrame_ = true;
         // The new rounded clip can expose an edge after WM_NCPAINT has already run.
         if (usesCompactFrame() && captionHeight_)
             paintWindowFrame();
         layout(true);
         advanceAnimation();
-        if (paintsResizeChrome()) {
+        // Do not let the sizing loop process another mouse position with
+        // the old canvas still attached to the already-moved child window.
+        if (sizingFrame_) UpdateWindow(canvas);
+        if (sizingFrame_ || paintsResizeChrome()) {
             UpdateWindow(window);
             UpdateWindow(bar_);
             GdiFlush();
@@ -932,8 +1090,11 @@ void App::onWindowPosition(UINT flags) {
     if (flags & SWP_SHOWWINDOW) layoutCaption();
     if (!affectsWindowLayout(flags)) return;
     updateDisplayProfile();
+    // DefWindowProc has already dispatched WM_SIZE and laid out the overlays.
+    if (sizingFrame_ && !(flags & SWP_NOSIZE)) return;
     syncNavigator();
     updateBorderlessTitle();
+    updateBorderlessScroll();
     layoutReadingHint();
     placeOcrPane();
 }

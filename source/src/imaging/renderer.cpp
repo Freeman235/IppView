@@ -10,6 +10,7 @@
 #include <dxgi1_3.h>
 #include <dxgi1_6.h>
 #include <psapi.h>
+#include <emmintrin.h>
 #include <array>
 #include <cmath>
 #include <cstring>
@@ -322,21 +323,38 @@ bool Renderer::canUseLayeredCanvas() const {
            static_cast<std::uint64_t>(client.right) * client.bottom * 4 <= layeredSurfaceLimit;
 }
 
-bool Renderer::resizeLayered(UINT width, UINT height) {
-    if (width == width_ && height == height_ && surface_ && layeredPixels_) return true;
-    if (static_cast<std::uint64_t>(width) * height * 4 > layeredSurfaceLimit) return false;
-    const auto size = D2D1::SizeU(width, height);
-    const auto format = D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED);
+static bool allocateReadback(ID2D1DeviceContext* context, UINT width, UINT height, D2D1_SIZE_U old,
+                             D2D1_ALPHA_MODE alpha, ComPtr<ID2D1Bitmap1>& surface, ComPtr<ID2D1Bitmap1>& readback) {
+    auto size = D2D1::SizeU(std::max(width + width / 4, old.width), std::max(height + height / 4, old.height));
+    if (static_cast<std::uint64_t>(size.width) * size.height * 4 > layeredSurfaceLimit ||
+        size.width > context->GetMaximumBitmapSize() || size.height > context->GetMaximumBitmapSize())
+        size = D2D1::SizeU(width, height);
+    const auto format = D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, alpha);
     const auto target = D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_TARGET, format, 96, 96);
     const auto staging = D2D1::BitmapProperties1(
         D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW, format, 96, 96);
+    if (FAILED(context->CreateBitmap(size, nullptr, 0, &target, &surface)) ||
+        FAILED(context->CreateBitmap(size, nullptr, 0, &staging, &readback))) return false;
+    return true;
+}
+
+bool Renderer::resizeLayered(UINT width, UINT height) {
+    if (static_cast<std::uint64_t>(width) * height * 4 > layeredSurfaceLimit) return false;
+    // Keep the target, staging bitmap and DIB together. Only the active rectangle is copied and presented.
+    const auto old = layeredReadback_ ? layeredReadback_->GetPixelSize() : D2D1::SizeU();
+    if (surface_ && layeredPixels_ && width <= old.width && height <= old.height) {
+        width_ = width;
+        height_ = height;
+        return true;
+    }
     Bitmap surface, readback;
-    if (FAILED(context_->CreateBitmap(size, nullptr, 0, &target, &surface)) ||
-        FAILED(context_->CreateBitmap(size, nullptr, 0, &staging, &readback))) return false;
+    if (!allocateReadback(context_.Get(), width, height, old, D2D1_ALPHA_MODE_PREMULTIPLIED, surface, readback))
+        return false;
+    const auto size = surface->GetPixelSize();
     BITMAPINFO info{};
     info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    info.bmiHeader.biWidth = static_cast<LONG>(width);
-    info.bmiHeader.biHeight = -static_cast<LONG>(height);
+    info.bmiHeader.biWidth = static_cast<LONG>(size.width);
+    info.bmiHeader.biHeight = -static_cast<LONG>(size.height);
     info.bmiHeader.biPlanes = 1;
     info.bmiHeader.biBitCount = 32;
     const HDC dc = CreateCompatibleDC(nullptr);
@@ -362,25 +380,42 @@ bool Renderer::resizeLayered(UINT width, UINT height) {
     return true;
 }
 
-bool Renderer::presentLayered(UINT titleHoverHeight) {
-    if (FAILED(layeredReadback_->CopyFromBitmap(nullptr, surface_.Get(), nullptr))) return false;
+PixelBuffer Renderer::layeredSnapshot() const {
+    if (!transparent() || !layeredPixels_ || !layeredReadback_) return {};
+    const size_t pitch = layeredReadback_->GetPixelSize().width * 4;
+    const size_t stride = width_ * 4;
+    PixelBuffer pixels{width_, height_, std::vector<std::uint8_t>(stride * height_)};
+    const auto* src = static_cast<const std::uint8_t*>(layeredPixels_);
+    for (UINT y = 0; y < height_; ++y)
+        std::memcpy(pixels.bgra.data() + y * stride, src + y * pitch, stride);
+    return pixels;
+}
+
+bool Renderer::presentLayered(std::optional<POINT> destination) {
+    const auto active = D2D1::RectU(0, 0, width_, height_);
+    if (FAILED(layeredReadback_->CopyFromBitmap(nullptr, surface_.Get(), &active))) return false;
     D2D1_MAPPED_RECT mapped{};
     if (FAILED(layeredReadback_->Map(D2D1_MAP_OPTIONS_READ, &mapped))) return false;
-    const size_t stride = width_ * 4;
-    auto* output = static_cast<std::uint8_t*>(layeredPixels_);
-    for (unsigned y = 0; y < height_; ++y)
-        std::memcpy(output + y * stride, mapped.bits + static_cast<size_t>(y) * mapped.pitch, stride);
+    const size_t pitch = layeredReadback_->GetPixelSize().width;
+    auto* output = static_cast<std::uint32_t*>(layeredPixels_);
+    // USER32 passes input through alpha-zero pixels. Apply the minimum only on the way to
+    // the presentation DIB, leaving the premultiplied source and all nonzero alpha values intact.
+    const auto floor = _mm_set1_epi32(0x01000000);
+    for (UINT y = 0; y < height_; ++y) {
+        const auto* src = reinterpret_cast<const std::uint32_t*>(mapped.bits + static_cast<size_t>(y) * mapped.pitch);
+        auto* dst = output + y * pitch;
+        UINT x = 0;
+        for (; x + 4 <= width_; x += 4) {
+            const auto pixels = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + x));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + x), _mm_max_epu8(pixels, floor));
+        }
+        for (; x < width_; ++x) dst[x] = (src[x] >> 24) ? src[x] : 0x01000000u;
+    }
     layeredReadback_->Unmap();
-    // Windows passes mouse input through alpha-zero pixels on a layered window.
-    // Reserve the minimum alpha for the title reveal area, leaving the rest of the canvas unchanged.
-    const size_t hoverPixels = static_cast<size_t>(width_) * std::min(height_, titleHoverHeight);
-    auto* pixels = static_cast<std::uint32_t*>(layeredPixels_);
-    for (size_t i = 0; i < hoverPixels; ++i)
-        if ((pixels[i] >> 24) == 0) pixels[i] = 0x01000000;
     SIZE size{static_cast<LONG>(width_), static_cast<LONG>(height_)};
     POINT origin{};
     BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
-    return UpdateLayeredWindow(layeredWindow_, nullptr, nullptr, &size, layeredDc_, &origin, 0, &blend, ULW_ALPHA);
+    return UpdateLayeredWindow(layeredWindow_, nullptr, destination ? &*destination : nullptr, &size, layeredDc_, &origin, 0, &blend, ULW_ALPHA);
 }
 
 bool Renderer::setLayeredWindow(HWND window) {
@@ -538,14 +573,17 @@ void Renderer::setFitImage(const PixelBuffer& pixels, Rect destination) {
         fitImage_ = upload(pixels);
 }
 
-static PixelBuffer readBitmap(ID2D1DeviceContext* context, ID2D1Bitmap1* bitmap) {
+static PixelBuffer readBitmap(ID2D1DeviceContext* context, ID2D1Bitmap1* bitmap, D2D1_SIZE_U size = {}) {
     if (!context || !bitmap) return {};
-    const auto size = bitmap->GetPixelSize();
+    const auto extent = bitmap->GetPixelSize();
+    if (!size.width) size = extent;
+    if (size.width > extent.width || size.height > extent.height) return {};
+    const auto active = D2D1::RectU(0, 0, size.width, size.height);
     const auto properties = D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
                                                     bitmap->GetPixelFormat(), 96, 96);
     ComPtr<ID2D1Bitmap1> staging;
     if (FAILED(context->CreateBitmap(size, nullptr, 0, &properties, &staging)) ||
-        FAILED(staging->CopyFromBitmap(nullptr, bitmap, nullptr))) return {};
+        FAILED(staging->CopyFromBitmap(nullptr, bitmap, &active))) return {};
     const size_t stride = static_cast<size_t>(size.width) * 4;
     PixelBuffer pixels{size.width, size.height, std::vector<std::uint8_t>(stride * size.height)};
     D2D1_MAPPED_RECT mapped{};
@@ -1119,7 +1157,7 @@ void Renderer::drawImage(const View& view, Point canvas, Point image, const Canv
         const float ratio = scale * std::max(source.x / bitmap.width, source.y / bitmap.height);
         // Reuse the uploaded textures between ticks. The exact target
         // always gets the normal reconstruction filter below.
-        if (appearance.motion == CanvasMotion::Wheel) return !warp_ && ratio < .75f ?
+        if (appearance.sizingFrame || appearance.motion == CanvasMotion::Wheel) return !warp_ && ratio < .75f ?
             D2D1_INTERPOLATION_MODE_MULTI_SAMPLE_LINEAR : D2D1_INTERPOLATION_MODE_LINEAR;
         if (appearance.motion != CanvasMotion::Still) {
             // The worker's crop is already close to the screen's sampling density.
@@ -1144,7 +1182,9 @@ void Renderer::drawImage(const View& view, Point canvas, Point image, const Canv
             static_cast<float>(r.x + r.width), static_cast<float>(r.y + r.height)}, image, view.turns), view.orientedSize(image));
         screen = {destination.left + local.left * scale, destination.top + local.top * scale,
                   destination.left + local.right * scale, destination.top + local.bottom * scale};
-        const float targetX = appearance.comparison ? 1.f : width_ / canvas.x, targetY = height_ / canvas.y;
+        D2D1::Matrix3x2F transform;
+        context_->GetTransform(&transform);
+        const float targetX = transform._11, targetY = transform._22;
         // A fractional bitmap edge only covers part of a pixel. Leave its
         // preview intact instead of clearing it to the canvas background.
         coverage = {std::ceil(screen.left * targetX) / targetX, std::ceil(screen.top * targetY) / targetY,
@@ -1292,14 +1332,79 @@ bool Renderer::draw(const View& view, Point image, const CanvasAppearance& appea
     return drawFrame(view, image, appearance, client, false);
 }
 
+HRESULT Renderer::drawScene(const View& view, Point image, const CanvasAppearance& appearance, Point canvas,
+                            D2D1_COLOR_F background, bool stretch, bool clip) {
+    context_->BeginDraw();
+    if (stretch) context_->SetTransform(D2D1::Matrix3x2F::Scale(width_ / canvas.x, height_ / canvas.y));
+    if (clip) context_->PushAxisAlignedClip(D2D1::RectF(0, 0, canvas.x, canvas.y), D2D1_ANTIALIAS_MODE_ALIASED);
+    context_->Clear(background);
+    if (appearance.canvasChecker) drawChecker({0, 0, canvas.x, canvas.y}, appearance.dark, appearance.dpiScale);
+    if (appearance.webtoon) drawReadingTiles(canvas, appearance);
+    else if (appearance.comparison) drawComparison(view, canvas, image, appearance, background);
+    else drawImage(view, canvas, image, appearance, background);
+    if (appearance.needsCanvasOverlay() || appearance.hasControls()) drawOverlays(view, canvas, appearance);
+    if (clip) context_->PopAxisAlignedClip();
+    if (stretch) context_->SetTransform(D2D1::Matrix3x2F::Identity());
+    const HRESULT result = context_->EndDraw();
+    if (displayTransform_) displayTransform_->SetInput(0, nullptr);
+    if (nativeWhite_) nativeWhite_->SetInput(0, nullptr);
+    if (nativeToneMap_) nativeToneMap_->SetInput(0, nullptr);
+    if (displayOpacity_) displayOpacity_->SetInput(0, nullptr);
+    return result;
+}
+
+bool Renderer::drawResize(const View& view, Point image, const CanvasAppearance& appearance, ResizeCanvas output) {
+    const auto [pixels, stride, w, h] = output;
+    if (!image_ || transparent() || floatOutput() || !pixels || !w || !h || stride < w ||
+        std::uint64_t{w} * h * 4 > layeredSurfaceLimit) return false;
+    const auto old = resizeTarget_ ? resizeTarget_->GetPixelSize() : D2D1::SizeU();
+    if (old.width < w || old.height < h) {
+        Bitmap target, staging;
+        if (!allocateReadback(context_.Get(), w, h, old, D2D1_ALPHA_MODE_IGNORE, target, staging)) return false;
+        resizeTarget_ = std::move(target);
+        resizeReadback_ = std::move(staging);
+    }
+
+    // Keep the last presented swap chain intact until the whole replacement
+    // frame is ready, including the scrollbar and overview at the new size.
+    const Point canvas{static_cast<float>(w), static_cast<float>(h)};
+    context_->SetTarget(resizeTarget_.Get());
+    const HRESULT result = drawScene(view, image, appearance, canvas, uiColor(d2dColor(appearance.background)), false, true);
+    context_->SetTarget(surface_.Get());
+    const auto active = D2D1::RectU(0, 0, w, h);
+    if (FAILED(result) || FAILED(resizeReadback_->CopyFromBitmap(nullptr, resizeTarget_.Get(), &active))) return false;
+    D2D1_MAPPED_RECT mapped{};
+    if (FAILED(resizeReadback_->Map(D2D1_MAP_OPTIONS_READ, &mapped))) return false;
+    for (size_t y = 0; y < h; ++y)
+        std::memcpy(pixels + y * stride * 4, mapped.bits + y * mapped.pitch, static_cast<size_t>(w) * 4);
+    return SUCCEEDED(resizeReadback_->Unmap());
+}
+
 bool Renderer::drawFrame(const View& view, Point image, const CanvasAppearance& appearance, RECT client, bool floating) {
     const bool measure = diagnostics_ && !memory_.afterFirstPresent;
     const auto drawStart = measure ? Clock::now() : Clock::time_point{};
-    const bool keepBuffers = appearance.liveResize && !appearance.comparison && !transparent() && width_ && height_;
     if (!transparent() && !setPresentationFormat(floating)) return false;
-    if (!resize(static_cast<UINT>(client.right), static_cast<UINT>(client.bottom), keepBuffers)) return false;
+    const UINT w = static_cast<UINT>(client.right), h = static_cast<UINT>(client.bottom);
+    // Present and a DComp scale change can reach the desktop on different
+    // frames. Keep a 1:1 visual while sizing and let the child HWND clip it.
+    // Grow in blocks only on the axes that run out of room.
+    const bool nativeSize = appearance.sizingFrame && composed();
+    const bool keepBuffers = appearance.liveResize && !nativeSize && !appearance.comparison &&
+                             !transparent() && width_ && height_;
+    auto target = D2D1::SizeU(w, h);
+    if (nativeSize) {
+        const auto grow = [](UINT available, UINT needed) {
+            return available >= needed ? available : (needed + 255u) & ~255u;
+        };
+        const auto capacity = D2D1::SizeU(grow(width_, w), grow(height_, h));
+        if (capacity.width <= context_->GetMaximumBitmapSize() && capacity.height <= context_->GetMaximumBitmapSize() &&
+            std::uint64_t{capacity.width} * capacity.height * (floating ? 8 : 4) <= layeredSurfaceLimit)
+            target = capacity;
+    }
+    if (!resize(target.width, target.height, keepBuffers)) return false;
     const Point canvas{static_cast<float>(client.right), static_cast<float>(client.bottom)};
-    const bool stretch = width_ != canvas.x || height_ != canvas.y;
+    const bool clip = nativeSize && width_ >= w && height_ >= h;
+    const bool stretch = !clip && (width_ != w || height_ != h);
     const bool legacyLinear = !appearance.comparison && !appearance.webtoon && linearBitmap_ && !hdrImage_ &&
                               appearance.manageDisplay && !transparent() && !floatOutput();
     const bool manage = appearance.manageDisplay || (appearance.comparison && appearance.comparison->managed);
@@ -1319,21 +1424,7 @@ bool Renderer::drawFrame(const View& view, Point image, const CanvasAppearance& 
         // Avoid retrying a failed allocation on every pointer message.
         panUnavailable_ = true;
     }
-    context_->BeginDraw();
-    // The visual maps the old buffer to the current viewport during the native sizing loop.
-    if (stretch) context_->SetTransform(D2D1::Matrix3x2F::Scale(width_ / canvas.x, height_ / canvas.y));
-    context_->Clear(background);
-    if (appearance.canvasChecker) drawChecker({0, 0, canvas.x, canvas.y}, appearance.dark, appearance.dpiScale);
-    if (appearance.webtoon) drawReadingTiles(canvas, appearance);
-    else if (appearance.comparison) drawComparison(view, canvas, image, appearance, background);
-    else drawImage(view, canvas, image, appearance, background);
-    if (overlay || controls) drawOverlays(view, canvas, appearance);
-    if (stretch) context_->SetTransform(D2D1::Matrix3x2F::Identity());
-    const HRESULT result = context_->EndDraw();
-    if (displayTransform_) displayTransform_->SetInput(0, nullptr);
-    if (nativeWhite_) nativeWhite_->SetInput(0, nullptr);
-    if (nativeToneMap_) nativeToneMap_->SetInput(0, nullptr);
-    if (displayOpacity_) displayOpacity_->SetInput(0, nullptr);
+    const HRESULT result = drawScene(view, image, appearance, canvas, background, stretch, transparent());
     if (FAILED(result)) {
         if (displayProfileActive_) {
             displayProfileActive_ = false;
@@ -1347,15 +1438,19 @@ bool Renderer::drawFrame(const View& view, Point image, const CanvasAppearance& 
         return false;
     }
     const auto presentStart = measure ? Clock::now() : Clock::time_point{};
+    const auto active = clip ? D2D1::SizeU(w, h) : D2D1::SizeU(width_, height_);
     if (std::exchange(captureCanvas_, false) && surface_->GetPixelFormat().format == DXGI_FORMAT_B8G8R8A8_UNORM &&
-        static_cast<std::uint64_t>(width_) * height_ * 4 <= layeredSurfaceLimit) {
-        try { canvasSnapshot_ = readBitmap(context_.Get(), surface_.Get()); }
+        static_cast<std::uint64_t>(active.width) * active.height * 4 <= layeredSurfaceLimit) {
+        try { canvasSnapshot_ = readBitmap(context_.Get(), surface_.Get(), active); }
         catch (const std::bad_alloc&) { canvasSnapshot_ = {}; }
     }
     if (diagnostics_ && floatOutput() && (measure || (!appearance.liveResize && appearance.motion == CanvasMotion::Still)))
         sampleOutput();
-    const bool ok = transparent() ? presentLayered(appearance.titleHoverHeight) :
-        SUCCEEDED(swap_->Present(0, 0)) && (!composed() || presentComposed({client.right, client.bottom}));
+    const SIZE viewport = clip ? SIZE{static_cast<LONG>(width_), static_cast<LONG>(height_)} :
+                                 SIZE{client.right, client.bottom};
+    const bool ok = transparent() ? presentLayered(appearance.layeredOrigin) :
+        SUCCEEDED(swap_->Present(0, 0)) && (!composed() || presentComposed(viewport));
+    if (!ok) canvasSnapshot_ = {};
     if (ok && measure) {
         timing_.drawMs = elapsedMs(drawStart, presentStart);
         timing_.presentMs = elapsedMs(presentStart, Clock::now());

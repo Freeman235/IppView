@@ -6,6 +6,7 @@
 #include <webp/decode.h>
 #endif
 #include "win_handle.h"
+#include "viewer_cpu.h"
 #include "extended_image.h"
 #include "raw_preview.h"
 #include "raw_decode.h"
@@ -52,6 +53,7 @@
 
 #ifdef IPPVIEW_STREAM_CODECS
 #include <compressapi.h>
+#include "png_scanlines.h"
 #include "jpeg_gain_map.h"
 #include "large_decode.h"
 #ifdef IPPVIEW_IPPSTILL_HDR
@@ -68,6 +70,7 @@ namespace {
 constexpr std::uint64_t MiB = 1024 * 1024;
 constexpr std::uint64_t pngMemoryLimit = 32 * MiB;
 constexpr std::uint64_t pngRowCacheBudget = 40 * MiB;
+constexpr std::uint64_t pngForegroundBudget = 128 * MiB;
 std::atomic<std::uint64_t> pngDiskReserved{};
 std::atomic<std::uint64_t> pngDiskWritten{};
 }
@@ -95,11 +98,44 @@ bool wantsPngDiskCache(unsigned width, unsigned height, const DiskCacheOptions& 
 }
 
 #ifdef IPPVIEW_STREAM_CODECS
+class JpegDetailCache {
+public:
+    JpegDetailCache() = default;
+    JpegDetailCache(const JpegDetailCache&) = delete;
+    JpegDetailCache& operator=(const JpegDetailCache&) = delete;
+    ~JpegDetailCache() { ippview_release_jpeg_detail(reader_); }
+
+    JpegRead** bind(FILE* file) {
+        // A file can be replaced while retaining its length and modification time.
+        // Compare the open handle, not the path used to reach it.
+        const auto revision = fileRevision(reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(file))));
+        if (revision != revision_) {
+            ippview_release_jpeg_detail(std::exchange(reader_, nullptr));
+            revision_ = revision;
+        }
+        return revision ? &reader_ : nullptr;
+    }
+private:
+    std::optional<FileRevision> revision_;
+    JpegRead* reader_{};
+};
+#endif
+
+std::shared_ptr<JpegDetailCache> makeJpegDetailCache() noexcept {
+#ifdef IPPVIEW_STREAM_CODECS
+    try { return std::make_shared<JpegDetailCache>(); }
+    catch (const std::bad_alloc&) {}
+#endif
+    return {};
+}
+
+#ifdef IPPVIEW_STREAM_CODECS
 class PngRowCache {
 public:
     PngRowCache(unsigned width, unsigned height, ImageRegion rows)
         : width_(width), height_(height), rowsArea_(rows), bytes_(static_cast<size_t>(rows.width) * rows.height * 4) {}
     ~PngRowCache() {
+        ippview_release_png_index(index_);
         if (compressor_) CloseCompressor(compressor_);
         releaseMemory();
         if (file_ != INVALID_HANDLE_VALUE) CloseHandle(file_);
@@ -107,11 +143,36 @@ public:
         if (diskReservedBytes_) pngDiskReserved.fetch_sub(diskReservedBytes_, std::memory_order_relaxed);
     }
 
+    static std::shared_ptr<PngRowCache> indexed(PngIndexLayout layout) {
+        const auto bytes = ippview_png_index_bytes(&layout);
+        MEMORYSTATUSEX state{sizeof(state)};
+        if (!bytes || !GlobalMemoryStatusEx(&state) || state.dwMemoryLoad >= 85)
+            return {};
+        auto cache = create(layout.width, layout.height, {0, 0, layout.width, layout.height});
+        if (!cache) return {};
+        cache->budget_ = std::min<std::uint64_t>({pngForegroundBudget, state.ullAvailPhys / 8,
+                                                  state.ullAvailPageFile / 8, state.ullAvailVirtual / 4});
+        if (!cache->reserve(bytes)) {
+            // Retain random access if only the extra space for packed tiles is unavailable.
+            layout.deflate_only = 1;
+            const auto smaller = ippview_png_index_bytes(&layout);
+            if (smaller >= bytes || !cache->reserve(smaller)) return {};
+        }
+        cache->index_ = ippview_create_png_index(&layout);
+        return cache->index_ ? cache : nullptr;
+    }
+
+    PngRowIndex* index() const { return index_; }
+
     static std::shared_ptr<PngRowCache> memory(unsigned width, unsigned height, ImageRegion rows, bool compact = false) {
         const auto bytes = static_cast<std::uint64_t>(rows.width) * rows.height * 4;
         MEMORYSTATUSEX state{sizeof(state)};
-        if (bytes > 64 * MiB || !GlobalMemoryStatusEx(&state)) return {};
-        const auto budget = std::min<std::uint64_t>({pngRowCacheBudget, state.ullAvailPhys / 8,
+        // Large uncompressed surfaces are requested only for the foreground
+        // image. They share the reservation counter with all other PNG rows.
+        const bool large = !compact && bytes > pngRowCacheBudget;
+        if (bytes > (large ? pngForegroundBudget : 64 * MiB) || !GlobalMemoryStatusEx(&state) ||
+            (large && state.dwMemoryLoad >= 85)) return {};
+        const auto budget = std::min<std::uint64_t>({large ? pngForegroundBudget : pngRowCacheBudget, state.ullAvailPhys / 8,
                                                    state.ullAvailPageFile / 8, state.ullAvailVirtual / 4});
         auto cache = create(width, height, rows);
         if (!cache) return {};
@@ -190,6 +251,7 @@ public:
 
     bool seal(bool alpha) {
         alpha_ = alpha;
+        if (index_) return ippview_png_index_complete(index_) != 0;
         const bool complete = healthy_ && rows_ == rowsArea_.height && flush();
         if (compressor_) CloseCompressor(std::exchange(compressor_, nullptr));
         std::vector<std::uint8_t>().swap(pending_);
@@ -206,13 +268,16 @@ public:
     bool alpha() const { return alpha_; }
     bool fullImage() const { return rowsArea_.width == width_ && rowsArea_.height == height_; }
     bool canStageDirectly() const { return fullImage() && memory_ != nullptr; }
+    bool largeSurface() const { return memory_ && bytes_ > pngRowCacheBudget; }
 
     class Reader {
     public:
-        explicit Reader(const PngRowCache& source) : source_(source) {}
+        Reader(const PngRowCache& source, const IppViewStreamRegion& region, const IppViewStreamImage& image)
+            : source_(source), region_(region), cancelled_(image.cancelled), context_(image.context) {}
         ~Reader() { if (decoder_) CloseDecompressor(decoder_); }
 
         bool read(unsigned y, unsigned x, unsigned width, std::uint8_t* row) {
+            if (source_.index_) return readIndexed(y, row);
             if (source_.bands_.empty()) return source_.read(y, x, width, row);
             const auto relative = y - source_.rowsArea_.y;
             const auto index = relative / bandRows;
@@ -237,7 +302,30 @@ public:
         }
 
     private:
+        // The filter consumes rows in order. Decode one bounded portion on its
+        // own worker to avoid speculative work after a zoom or drag is cancelled.
+        bool readIndexed(unsigned y, std::uint8_t* row) {
+            const unsigned first = std::max(region_.y, y - y % pngRestartRows);
+            const auto stride = static_cast<size_t>(region_.width) * 4;
+            if (y == first) {
+                const unsigned remaining = region_.y + region_.height - y;
+                const unsigned count = std::min(remaining, pngRestartRows - y % pngRestartRows);
+                if (!replay_) {
+                    const auto rows = std::min<unsigned>(region_.height, pngRestartRows);
+                    replay_.reset(new (std::nothrow) std::uint8_t[rows * stride]);
+                }
+                if (!replay_ || !ippview_replay_png_rows(source_.index_, first, count, region_.x, region_.width,
+                                                        replay_.get(), cancelled_, context_)) return false;
+            }
+            std::memcpy(row, replay_.get() + (y - first) * stride, stride);
+            return true;
+        }
+
         const PngRowCache& source_;
+        IppViewStreamRegion region_;
+        int (*cancelled_)(void*);
+        void* context_;
+        std::unique_ptr<std::uint8_t[]> replay_;
         DECOMPRESSOR_HANDLE decoder_{};
         unsigned decodedBand_ = std::numeric_limits<unsigned>::max();
         std::vector<std::uint8_t> scratch_;
@@ -351,6 +439,7 @@ private:
     }
 
     HANDLE file_ = INVALID_HANDLE_VALUE;
+    PngRowIndex* index_{};
     static constexpr unsigned bandRows = 24;
     struct Band { std::unique_ptr<std::uint8_t[]> data; size_t size; bool compressed; };
     COMPRESSOR_HANDLE compressor_{};
@@ -653,7 +742,7 @@ FILE* openArchiveReader(const ArchiveTempImage& temp) {
     return raw;
 }
 
-enum class StreamWork { Bounded, Thumbnail, Display, FullSize };
+enum class StreamWork { Bounded, Thumbnail, Display, FirstScan, FullSize };
 
 WinHandle decodeScratchFile(std::uint64_t bytes, RegionDecoder decoder) noexcept try {
     const auto directory = std::filesystem::temp_directory_path();
@@ -680,7 +769,8 @@ StreamPixels readStream(const std::filesystem::path& path, const std::atomic<std
                         PngStreamOptions png = {}, std::span<const std::uint8_t> bytes = {},
                         const ArchiveTempImage* temp = nullptr, const IppViewJpegSource* growing = nullptr,
                         StreamFile* gainReader = nullptr, StreamWork work = StreamWork::Bounded,
-                        bool* progressive = nullptr) {
+                        bool* progressive = nullptr, JpegDetailCache* jpegDetail = nullptr,
+                        std::shared_ptr<PngRowCache>* indexedRows = nullptr) {
     PixelBuffer pixels;
     struct ReadContext {
         const std::atomic<std::uint64_t>& latest;
@@ -693,6 +783,7 @@ StreamPixels readStream(const std::filesystem::path& path, const std::atomic<std
         std::shared_ptr<LinearPixels> linear;
         std::vector<unsigned> columns, rows;
         const IppViewStreamRegion* region{};
+        std::shared_ptr<PngRowCache>* indexedRows{};
         std::unique_lock<std::timed_mutex> largeDecode;
         WinHandle scratch;
         RegionDecoder decoder{};
@@ -702,12 +793,23 @@ StreamPixels readStream(const std::filesystem::path& path, const std::atomic<std
 #endif
     } read{latest, generation, pixels, cache, png.displayLimits, nullptr, {}, {}, {}, {}, region};
     read.decoder = decoder;
+    read.indexedRows = indexedRows;
     IppViewStreamImage stream{};
     IppViewJpegTiming jpegTiming{};
     IppViewPngTiming pngTiming{};
     stream.limit_width = limits.first;
     stream.limit_height = limits.second;
     stream.context = &read;
+    if (indexedRows) {
+        stream.png_begin_index = [](void* context, const PngIndexLayout* layout) {
+            auto& cache = *static_cast<ReadContext*>(context)->indexedRows;
+            cache = PngRowCache::indexed(*layout);
+            return cache ? cache->index() : nullptr;
+        };
+        stream.png_discard_index = [](void* context) {
+            static_cast<ReadContext*>(context)->indexedRows->reset();
+        };
+    }
     stream.color_profile = hasProfile;
 #ifdef IPPVIEW_LCMS
     if (decoder == RegionDecoder::Jpeg && png.mapJpegCmyk) {
@@ -824,6 +926,7 @@ StreamPixels readStream(const std::filesystem::path& path, const std::atomic<std
     const bool allowPng = decoder == RegionDecoder::Png && (region || rowsOnly || work == StreamWork::Display);
     if (allowJpeg) {
         stream.jpeg_thumbnail = work == StreamWork::Thumbnail;
+        stream.jpeg_allow_first_scan = work == StreamWork::FirstScan;
         if (work == StreamWork::FullSize) stream.jpeg_full_limit = static_cast<unsigned>(fullPictureByteLimit);
     }
     if (allowJpeg || allowPng) {
@@ -854,17 +957,20 @@ StreamPixels readStream(const std::filesystem::path& path, const std::atomic<std
     };
     stream.cancelled = [](void* context) -> int {
         const auto& value = *static_cast<const ReadContext*>(context);
+        viewer::yieldDecodeSlice();
         return value.latest.load(std::memory_order_relaxed) != value.expected;
     };
     bool ok = false;
     if (growing) ok = ippview_read_jpeg_stream(growing, &stream) != 0;
     if (region && cache && cache->covers(*region)) {
-        PngRowCache::Reader reader(*cache);
+        PngRowCache::Reader reader(*cache, *region, stream);
         read.reader = &reader;
         stream.load_row = [](void* context, unsigned y, unsigned x, unsigned width, std::uint8_t* row) {
             return static_cast<int>(static_cast<ReadContext*>(context)->reader->read(y, x, width, row));
         };
         ok = ippview_read_png_rows(&stream, region, cache->alpha());
+        read.reader = nullptr;
+        stream.load_row = nullptr;
     }
     if (!growing && !ok && !bytes.empty() && !stream.cancelled(stream.context)) {
         ok = decoder == RegionDecoder::Jpeg ? ippview_read_jpeg_memory(bytes.data(), bytes.size(), &stream, region) :
@@ -892,13 +998,18 @@ StreamPixels readStream(const std::filesystem::path& path, const std::atomic<std
                 stream.target_image = [](void* context, unsigned width, unsigned height) {
                     return static_cast<ReadContext*>(context)->cache->stagingImage(width, height);
                 };
-                stream.target_row = [](void* context, unsigned y, size_t bytes) {
+                // On large images the preview worker can populate the cache
+                // from its own bands while the decoder reconstructs the next.
+                if (!cache->largeSurface()) stream.target_row = [](void* context, unsigned y, size_t bytes) {
                     return static_cast<ReadContext*>(context)->cache->stagingRow(y, bytes);
                 };
-            } else stream.store_row = [](void* context, unsigned y, const std::uint8_t* row, size_t bytes) {
+            }
+            if (!stream.target_row) stream.store_row = [](void* context, unsigned y, const std::uint8_t* row, size_t bytes) {
                 static_cast<ReadContext*>(context)->cache->store(y, row, bytes);
             };
         }
+        if (jpegDetail && !temp && region && decoder == RegionDecoder::Jpeg)
+            stream.jpeg_detail = jpegDetail->bind(file.get());
         ok = decoder == RegionDecoder::Jpeg ? ippview_read_jpeg(file.get(), &stream, region) :
                                               ippview_read_png(file.get(), &stream, region);
         if (ok && gainReader) *gainReader = std::move(file);
@@ -1219,6 +1330,8 @@ bool streamPreview(const DecodeRequest& request, const std::atomic<std::uint64_t
     const bool needsRows = previewWidth < width || previewHeight < height;
     std::pair pngDisplayLimits{request.maxWidth, request.maxHeight};
     std::shared_ptr<PngRowCache> cache;
+    std::shared_ptr<PngRowCache> indexedRows;
+    bool tryIndex = false;
     if (decoder == RegionDecoder::Png && needsRows && !request.thumbnail && !request.diskCache &&
         static_cast<std::uint64_t>(width) * height * 4 > 96 * MiB) {
         // Keep a sharper full-image fallback for zooms outside the native-resolution crop.
@@ -1230,6 +1343,10 @@ bool streamPreview(const DecodeRequest& request, const std::atomic<std::uint64_t
         const auto fullBytes = static_cast<std::uint64_t>(width) * height * 4;
         if (fullBytes <= pngRowCacheBudget)
             cache = PngRowCache::memory(width, height, {0, 0, width, height}, !request.diskCache && fullBytes > 8 * MiB);
+        else if (!request.diskCache && !request.speculative && !request.archive) {
+            tryIndex = fullBytes >= 64 * MiB;
+            if (!tryIndex) cache = PngRowCache::memory(width, height, {0, 0, width, height});
+        }
         if (!cache) {
             // Keep enough scanlines for the usual centre zoom, including mid-range steps.
             const bool largeCanvas = request.maxWidth >= 3840 && request.maxHeight >= 2160;
@@ -1247,6 +1364,7 @@ bool streamPreview(const DecodeRequest& request, const std::atomic<std::uint64_t
         }
     }
     bool jpegQuarterPreview = false;
+    bool allowFirstScan = false;
     std::pair<unsigned, unsigned> quickFit;
     if (decoder == RegionDecoder::Jpeg && request.jpegFitWidth && request.jpegFitHeight) {
         const unsigned fitWidth = orient >= 5 ? request.jpegFitHeight : request.jpegFitWidth;
@@ -1257,6 +1375,10 @@ bool streamPreview(const DecodeRequest& request, const std::atomic<std::uint64_t
         jpegQuarterPreview = quarterWidth >= width * fit && quarterHeight >= height * fit &&
                              quarterWidth <= previewWidth && quarterHeight <= previewHeight &&
                              (quarterWidth < previewWidth || quarterHeight < previewHeight);
+        // The interleaved DC scan contains one luma value per 8x8 block.
+        // Only show it transiently when this grid nearly covers the viewport.
+        allowFirstScan = jpegQuarterPreview && request.jpegQuickOnly && request.jpegResizeQuickPreview &&
+            !request.advancedColor && !request.archive && fit * 8 <= 1.25;
         if (jpegQuarterPreview && profile && request.jpegResizeQuickPreview) {
             const Point canvas{static_cast<float>(request.jpegFitWidth), static_cast<float>(request.jpegFitHeight)};
             const Point source{static_cast<float>(image.width), static_cast<float>(image.height)};
@@ -1286,7 +1408,9 @@ bool streamPreview(const DecodeRequest& request, const std::atomic<std::uint64_t
                               profile != nullptr},
                              bytes, image.archiveTemp.get(), nullptr, wantGain ? &gainReader : nullptr,
                              request.thumbnail ? StreamWork::Thumbnail :
-                             request.speculative ? StreamWork::Bounded : StreamWork::Display, &progressive);
+                             request.speculative ? StreamWork::Bounded :
+                             allowFirstScan ? StreamWork::FirstScan : StreamWork::Display, &progressive, nullptr,
+                             tryIndex ? &indexedRows : nullptr);
     if (result.pixels.bgra.empty()) return false;
     const auto transformStart = timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     if (!result.quarterJpegPreview) quickFit = {};
@@ -1303,7 +1427,8 @@ bool streamPreview(const DecodeRequest& request, const std::atomic<std::uint64_t
         std::chrono::steady_clock::now() - transformStart).count();
     image.preview = std::move(result.pixels);
     image.alpha = result.alpha;
-    image.quarterJpegPreview = result.quarterJpegPreview;
+    image.progressiveJpegPreview = progressive && request.jpegQuickOnly;
+    image.quarterJpegPreview = result.quarterJpegPreview && !image.progressiveJpegPreview;
     image.progressiveJpeg = decoder == RegionDecoder::Jpeg && progressive;
     image.colorManaged = result.mappedColor || profile != nullptr;
     image.decodedColor = result.mappedColor;
@@ -1315,7 +1440,8 @@ bool streamPreview(const DecodeRequest& request, const std::atomic<std::uint64_t
     image.regionDecoder = decoder;
     image.backend = decoder == RegionDecoder::Jpeg ? L"libjpeg-turbo" : L"libpng";
     if (decoder == RegionDecoder::Jpeg && image.toneMapped) image.backend = L"libjpeg-turbo (Ultra HDR)";
-    if (cache && cache->seal(result.alpha)) image.pngRows = std::move(cache);
+    if (indexedRows && indexedRows->seal(result.alpha)) image.pngRows = std::move(indexedRows);
+    else if (cache && cache->seal(result.alpha)) image.pngRows = std::move(cache);
     return true;
 }
 
@@ -1377,7 +1503,8 @@ RegionResult readStreamRegion(const RegionRequest& request, const std::atomic<st
                              false, capture.get(), false, nullptr, false,
                              {.allowUnmanaged = true, .mapColor = request.embeddedIcc, .captureLinear = native,
                               .mapJpegCmyk = request.mapJpegCmyk}, bytes, request.archiveTemp.get(),
-                             nullptr, wantGain ? &gainReader : nullptr, StreamWork::Display);
+                             nullptr, wantGain ? &gainReader : nullptr, StreamWork::Display, nullptr,
+                             request.jpegDetail.get());
     if (wantGain) {
         result.pixels.linear = jpegGainPlane(std::move(gainReader), bytes, request.fileBytes,
             latest, request.generation, result.pixels, region, profile.Get(), true);
@@ -1700,6 +1827,30 @@ bool readScRgbJxr(IWICImagingFactory* factory, IWICBitmapFrameDecode* frame,
     return true;
 }
 
+// The WMP decoder can supply opaque SDR BGR directly. Asking the generic
+// converter for scanlines of an RGBHalf frame can retain several full-frame
+// intermediates. Keep the decoder's own SDR mapping and the same Fant scaler.
+ComPtr<IWICBitmap> readJxrBgr(IWICImagingFactory* factory, IWICBitmapFrameDecode* frame) {
+    ComPtr<IWICBitmapSourceTransform> transform;
+    WICPixelFormatGUID format = GUID_WICPixelFormat32bppBGR;
+    UINT width{}, height{};
+    if (FAILED(frame->GetSize(&width, &height)) || !width || !height ||
+        std::uint64_t{width} * height > jxrSourceByteLimit / 8 ||
+        FAILED(frame->QueryInterface(IID_PPV_ARGS(&transform))) ||
+        FAILED(transform->GetClosestPixelFormat(&format)) || format != GUID_WICPixelFormat32bppBGR) return {};
+
+    ComPtr<IWICBitmap> bitmap;
+    ComPtr<IWICBitmapLock> lock;
+    UINT stride{}, bytes{};
+    BYTE* pixels{};
+    if (FAILED(factory->CreateBitmap(width, height, format, WICBitmapCacheOnLoad, &bitmap)) ||
+        FAILED(bitmap->Lock(nullptr, WICBitmapLockWrite, &lock)) || FAILED(lock->GetStride(&stride)) ||
+        FAILED(lock->GetDataPointer(&bytes, &pixels)) ||
+        FAILED(transform->CopyPixels(nullptr, width, height, &format, WICBitmapTransformRotate0,
+                                     stride, bytes, pixels)) || format != GUID_WICPixelFormat32bppBGR) return {};
+    return bitmap;
+}
+
 bool readLargeJxrPreview(IWICImagingFactory* factory, IWICBitmapFrameDecode* frame, IWICColorContext* profile,
                          const DecodeRequest& request, unsigned orient, Image& image) {
     WICPixelFormatGUID format{};
@@ -1714,7 +1865,17 @@ bool readLargeJxrPreview(IWICImagingFactory* factory, IWICBitmapFrameDecode* fra
 
     // WIC can materialize native JPEG XR pixels. Bound that allocation and convert high-bit-depth
     // input before scaling, so the scaler can use its ordinary PBGRA path.
-    if (!copyExternalSource(factory, frame, profile, orient, request, image)) return false;
+    if (format == GUID_WICPixelFormat64bppRGBHalf) {
+        // Preserve any supported ICC transform. Only replace format-only conversion.
+        ComPtr<IWICBitmapSource> source(frame);
+        const bool managed = request.embeddedIcc && profile && applyColor(factory, source, profile);
+        if (!managed) {
+            if (auto bgr = readJxrBgr(factory, frame)) source = bgr;
+        }
+        if (!copyExternalSource(factory, source, nullptr, orient, request, image)) return false;
+        image.hasEmbeddedIcc = profile != nullptr;
+        image.colorManaged = managed;
+    } else if (!copyExternalSource(factory, frame, profile, orient, request, image)) return false;
     image.alpha = mayHaveAlpha(factory, frame, format);
     image.backend = L"Windows Imaging Component";
     return true;
@@ -2076,8 +2237,9 @@ bool copyIppStillColorBands(const heif_view::BgraSource& source, const DecodeReq
         previewSize(area.width, area.height, request.maxWidth, request.maxHeight);
     if (!w || w > area.width || h >= area.height || std::uint64_t(w) * h * 4 > previewByteLimit) return false;
     constexpr unsigned maxBands = 6;
-    const auto bands = std::min({maxBands, std::thread::hardware_concurrency(), h / 64,
-                                 static_cast<unsigned>(count / MiB)});
+    const bool parallel = !request.speculative && !request.thumbnail && viewer::viewerParallelPreview();
+    const auto workerLimit = viewer::viewerCpuLimited ? (parallel ? 2u : 1u) : std::thread::hardware_concurrency();
+    const auto bands = std::min({maxBands, workerLimit, h / 64, static_cast<unsigned>(count / MiB)});
     if (bands < 2 || cancelled()) return false;
 
     PixelBuffer pixels;

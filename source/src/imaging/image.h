@@ -42,6 +42,8 @@ enum class RawSource { None, Embedded, Full, Unverified };
 enum class PhotoshopSource { None, Composite, Layers, Thumbnail };
 enum class PixelAlpha { Premultiplied, Straight };
 class PngRowCache;
+class JpegDetailCache;
+std::shared_ptr<JpegDetailCache> makeJpegDetailCache() noexcept;
 class NativeRows;
 struct JxlTimeline;
 struct LinearPixels;
@@ -112,6 +114,7 @@ struct Image {
     bool hasEmbeddedIcc{};
     bool quarterJpegPreview{};
     bool progressiveJpeg{};
+    bool progressiveJpegPreview{}; // Provisional first scan. Never cache or promote to the final image.
     bool scaledOnly{};
     RegionDecoder regionDecoder{};
     unsigned exifOrientation{1};
@@ -247,6 +250,8 @@ struct RegionRequest {
     PhotoshopSource photoshopSource{};
     bool photoshopWhiteMatte{};
     bool photoshopWebtoon{};
+    // Only the serial display worker may use this source's buffered scans.
+    std::shared_ptr<JpegDetailCache> jpegDetail;
 };
 
 struct RegionResult {

@@ -206,6 +206,7 @@ void App::clearSourceCaches() {
     pendingDiskPreview_.reset();
     diskPreviewHit_ = false;
     diskDetailHits_ = 0;
+    jpegDetail_.reset();
     cancelPngCache();
     clearDetail();
     clearIppStillDetailCache();
@@ -244,12 +245,17 @@ bool App::expensivePngDetail() const {
 }
 
 void App::beginViewMotion() {
-    if (loading_ || image_.animationFrames >= 2 || panHeld()) return;
+    if (loading_ || panHeld()) return;
+    if (image_.animationFrames >= 2 && !dragging_) return;
+    if (limitedCpu_ && !viewInMotion() && previewCache_.preloading()) {
+        cancelPreload();
+        schedulePreload();
+    }
     const bool captured = dragging_ || readingGrab_;
     if (reading() && (!captured || seeking_ || !isPhotoshopReading())) return;
     if (captured) {
         KillTimer(window, viewMotionTimer);
-    } else if (static_cast<std::uint64_t>(image_.width) * image_.height < 8 * MiB ||
+    } else if ((!borderless_ && static_cast<std::uint64_t>(image_.width) * image_.height < 8 * MiB) ||
                !SetTimer(window, viewMotionTimer, viewMotionIdleMs, nullptr)) return;
     detailBlendStart_ = {};
     viewMotionUntil_ = captured ? Clock::time_point::max() :
@@ -259,6 +265,7 @@ void App::beginViewMotion() {
 bool App::cancelViewMotion() {
     panPending_ = false;
     wheelZoom_.reset();
+    frameZoom_.reset();
     if (!viewInMotion()) return false;
     if (panHeld() && isPhotoshopReading()) renderer_->releaseReadingPair();
     KillTimer(window, viewMotionTimer);
@@ -275,6 +282,16 @@ void App::finishViewMotion() {
 
 void App::scheduleDetail(UINT delay, bool allowLarge) {
     if (inWebtoon()) return;
+    // Motion can outrun even cached PNG rows. The existing texture follows the
+    // transform until mouse-up or the last wheel frame requests the exact crop.
+    const auto decoder = image_.regionDecoder;
+    const bool costlyCrop = expensivePngDetail() || image_.rawSource != RawSource::None ||
+        decoder == RegionDecoder::Tiff || decoder == RegionDecoder::TiffBlocks ||
+        decoder == RegionDecoder::Rows || decoder == RegionDecoder::Svg;
+    if (!reading() && viewInMotion() && costlyCrop) {
+        cancelDetailRequest();
+        return;
+    }
     if (!hasImage() || image_.regionDecoder == RegionDecoder::None) {
         clearDetail(true);
         return;
@@ -431,8 +448,8 @@ void App::scheduleDetail(UINT delay, bool allowLarge) {
 void App::queueDetail(DetailRegion requested, DetailRegion needed, ImageRegion visible,
                       DetailPlanFlags flags, bool cachedRows, UINT delay) {
     const bool photoshopReading = reading() && image_.regionDecoder == RegionDecoder::Photoshop;
-    // A progressive crop needs every scan of the image. Keep drawing the preview
-    // and cached crops until the pointer pauses. Mouse-up schedules immediately.
+    // Even with buffered JPEG scans, keep reconstruction and texture uploads
+    // off the pointer path. Mouse-up schedules the settled crop immediately.
     const bool deferProgressive = deferProgressiveDetail();
     if (pendingDetail_) {
         const auto action = pendingDetail_->action(needed, visible, flags.moving || photoshopReading, delay);
@@ -519,6 +536,11 @@ void App::requestDetail() {
     // A temporary SDR comparison must not replace the HDR crop with an SDR-only cache entry.
     const bool hdrDetail = hdrRequested_ && canOutputHdr() && supportsLinearDetail(image_);
     request.advancedColor = (ippStill || hdrDetail) ? renderer_->hasLinearImage() : renderer_->usingLinearImage();
+    if (image_.progressiveJpeg && prefs_.cache == CacheMode::Memory && !activeArchive_ &&
+        !reading() && !request.advancedColor && !request.mapJpegCmyk) {
+        if (!jpegDetail_) jpegDetail_ = makeJpegDetailCache();
+        request.jpegDetail = jpegDetail_;
+    }
     if (!activeArchive_ && prefs_.cache == CacheMode::Disk) request.diskOptions = configuredDiskCache();
     if (smoke_.hold && reading()) ++smokeReadingRequests_;
     if (smoke_.hold && request.decoder == RegionDecoder::Jpeg) ++smokeJpegDetailRequests_;

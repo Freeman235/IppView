@@ -210,11 +210,24 @@ void ThumbnailStrip::reset() {
     scroll_ = 0;
     selected_ = std::numeric_limits<size_t>::max();
     ready_ = false;
+    if (visible_) InvalidateRect(window_, nullptr, FALSE);
+}
+
+void ThumbnailStrip::invalidateTile(size_t index) {
+    if (!visible_) return;
+    const auto [first, end] = visibleRange(viewport_, scroll_);
+    if (index < first || index >= end) return;
+    RECT area{};
+    GetClientRect(window_, &area);
+    area.left = tileLeft(index, scroll_);
+    area.right = area.left + step() - dip(5);
+    InvalidateRect(window_, &area, FALSE);
 }
 
 void ThumbnailStrip::invalidate(size_t index) {
     for (auto& slot : slots_) if (slot.pending == index) slot.cancel();
-    entries_.remove_if([index](const Entry& entry) { return entry.index == index; });
+    if (entries_.remove_if([index](const Entry& entry) { return entry.index == index; }))
+        invalidateTile(index);
 }
 
 void ThumbnailStrip::update(size_t selected, bool autoExif, bool embeddedIcc, bool ready, const PixelBuffer* current) {
@@ -223,11 +236,13 @@ void ThumbnailStrip::update(size_t selected, bool autoExif, bool embeddedIcc, bo
         embeddedIcc_ = embeddedIcc;
         reset();
     }
-    const bool changed = selected_ != selected;
-    selected_ = selected;
+    const auto previous = std::exchange(selected_, selected);
     ready_ = ready;
     if (!visible_) return;
     if (!ready_) {
+        // A click can overtake an already published tile. Keep it before
+        // cancelling unfinished work to give the main image priority.
+        consume();
         cancel();
         cancelRefresh();
     }
@@ -235,12 +250,16 @@ void ThumbnailStrip::update(size_t selected, bool autoExif, bool embeddedIcc, bo
         const auto* cached = find(selected_);
         if (!cached || !cached->bitmap) remember(selected_, *current);
     }
-    arrange(changed);
+    if (previous != selected_ || arrangedCount_ != count_()) arrange(previous != selected_, previous);
+    else requestNext();
 }
 
-void ThumbnailStrip::arrange(bool revealSelected) {
+void ThumbnailStrip::arrange(bool revealSelected, std::optional<size_t> previousSelection) {
     RECT client{};
     GetClientRect(window_, &client);
+    const auto oldCount = std::exchange(arrangedCount_, count_());
+    const int oldViewport = viewport_;
+    const double oldScroll = scroll_;
     viewport_ = std::max(0L, client.right - dip(16));
     if (revealSelected && selected_ < count_()) {
         const double left = static_cast<double>(selected_) * step();
@@ -251,7 +270,10 @@ void ThumbnailStrip::arrange(bool revealSelected) {
     const auto [first, end] = visibleRange(viewport_, scroll_);
     for (auto& slot : slots_)
         if (slot.pending && (*slot.pending + 1 < first || *slot.pending > end)) slot.cancel();
-    InvalidateRect(window_, nullptr, FALSE);
+    if (previousSelection && oldCount == arrangedCount_ && oldViewport == viewport_ && oldScroll == scroll_) {
+        invalidateTile(*previousSelection);
+        invalidateTile(selected_);
+    } else InvalidateRect(window_, nullptr, FALSE);
     requestNext();
 }
 
@@ -350,6 +372,7 @@ bool ThumbnailStrip::remember(size_t index, const PixelBuffer& pixels, std::opti
     entry->height = pixels.height;
     entry->revision = revision;
     entry->candidate.reset();
+    invalidateTile(index);
     return true;
 }
 
@@ -421,21 +444,15 @@ void ThumbnailStrip::requestNext() {
 }
 
 void ThumbnailStrip::consume() {
-    bool changed{};
     for (auto& slot : slots_) {
         if (!slot.pending) continue;
         auto result = slot.worker->take();
         if (!result) continue;
         slot.pending.reset();
-        if (visible_ && !find(result->first.index)) {
+        if (visible_ && !find(result->first.index))
             remember(result->first.index, result->second.pixels, result->second.revision);
-            changed = true;
-        }
     }
-    if (visible_) {
-        if (changed) InvalidateRect(window_, nullptr, FALSE);
-        requestNext();
-    }
+    if (visible_) requestNext();
 }
 
 void ThumbnailStrip::checkFileRevisions() {
@@ -489,7 +506,6 @@ void ThumbnailStrip::consumeRefresh() {
     if (!opacity_ || !ready_ || resizePaused_) return;
     const auto& [batch, results] = *finished;
     const auto [first, end] = visibleRange(viewport_, scroll_);
-    bool updated{};
     for (size_t i = 0; i < results.size(); ++i) {
         const auto& item = batch.items[i];
         const auto index = item.request.index;
@@ -501,10 +517,8 @@ void ThumbnailStrip::consumeRefresh() {
             entry->candidate = result.revision == entry->revision ? std::nullopt : result.revision;
         } else if (remember(index, result.pixels, result.revision)) {
             sourceChanged_(item.request.image.path);
-            updated = true;
         }
     }
-    if (updated) InvalidateRect(window_, nullptr, FALSE);
 }
 
 void ThumbnailStrip::paintPinned(HDC dc, const RECT& box) {
@@ -514,18 +528,18 @@ void ThumbnailStrip::paintPinned(HDC dc, const RECT& box) {
         OffsetViewportOrgEx(dc, box.left, box.top, nullptr);
         const RECT client{0, 0, box.right - box.left, box.bottom - box.top};
         const int viewport = std::max(0L, client.right - dip(16));
-        paint(dc, client, viewport, std::min(scroll_, scrollLimit(viewport)));
+        paint(dc, client, viewport, std::min(scroll_, scrollLimit(viewport)), dc);
         RestoreDC(dc, saved);
     }
 }
 
-void ThumbnailStrip::paintWindow(HDC dc) {
+void ThumbnailStrip::paintWindow(HDC dc, HDC clip) {
     RECT client{};
     GetClientRect(window_, &client);
-    paint(dc, client, viewport_, scroll_);
+    paint(dc, client, viewport_, scroll_, clip);
 }
 
-void ThumbnailStrip::paint(HDC dc, const RECT& client, int viewport, double scroll) {
+void ThumbnailStrip::paint(HDC dc, const RECT& client, int viewport, double scroll, HDC clip) {
     fill(dc, client, colors_.surface);
     fill(dc, {0, 0, client.right, 1}, colors_.border);
     const HDC source = CreateCompatibleDC(dc);
@@ -537,6 +551,9 @@ void ThumbnailStrip::paint(HDC dc, const RECT& client, int viewport, double scro
     for (size_t i = first; i < end; ++i) {
         const int x = tileLeft(i, scroll);
         const RECT tile{x, dip(5), x + step() - dip(5), client.bottom - dip(17)};
+        // The buffered DC may span every tile between the old and new selections.
+        // BeginPaint's DC retains the actual disjoint update region.
+        if (!RectVisible(clip, &tile)) continue;
         if (i == selected_)
             roundChrome(dc, tile, dip(ui::buttonDiameter), colors_.selected, colors_.selected);
         const LONG center = (tile.left + tile.right) / 2;
@@ -601,11 +618,11 @@ LRESULT CALLBACK ThumbnailStrip::procedure(HWND hwnd, UINT msg, WPARAM wp, LPARA
         PAINTSTRUCT paint{};
         const HDC dc = BeginPaint(hwnd, &paint);
         if (!IsRectEmpty(&paint.rcPaint))
-            paintBuffered(dc, paint.rcPaint, [&](HDC buffer) { self->paintWindow(buffer); });
+            paintBuffered(dc, paint.rcPaint, [&](HDC buffer) { self->paintWindow(buffer, dc); });
         EndPaint(hwnd, &paint);
         return 0;
     }
-    case WM_PRINTCLIENT: self->paintWindow(reinterpret_cast<HDC>(wp)); return 0;
+    case WM_PRINTCLIENT: self->paintWindow(reinterpret_cast<HDC>(wp), reinterpret_cast<HDC>(wp)); return 0;
     case WM_MOUSEWHEEL:
         if (GET_KEYSTATE_WPARAM(wp) & MK_CONTROL) return SendMessageW(self->owner_, msg, wp, lp);
         self->wheel(GET_WHEEL_DELTA_WPARAM(wp));

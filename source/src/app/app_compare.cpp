@@ -145,7 +145,7 @@ void App::prepareCompare(CanvasAppearance& appearance) {
     appearance.comparison = ComparisonDraw{
         .reference = compare_.bitmap.Get(), .view = compare_.reference, .source = compare_.source,
         .split = compare_.split, .showA = compare_.showA, .leftActive = compare_.leftActive,
-        .checker = prefs_.checker && compare_.alpha && !highContrast_ && !renderer_->transparent(),
+        .checker = !borderless_ && prefs_.checker && compare_.alpha && !highContrast_,
         .managed = compare_.managed || prefs_.srgbFallback,
         .leftLabel = sideLabel(L"A", compare_.reference, pane, compare_.source, reduced),
         .rightLabel = sideLabel(L"B", view_, pane, imageSize(), false)

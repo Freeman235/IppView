@@ -15,6 +15,8 @@ struct NavigatorPlacement {
 std::optional<NavigatorPlacement> navigatorPlacement(HWND owner, NavigatorMode mode,
     std::optional<NavigatorPosition> desktopPosition, unsigned dockY, int width, int height, int gap);
 
+void paintNavigatorMarks(HDC dc, const Overview& geometry, COLORREF indicator, int dpi);
+
 class NavigatorWindow {
 public:
     void refreshLanguage();
@@ -45,7 +47,9 @@ private:
     Point grab_{};
 
     bool create();
-    void prepareThumbnail();
+    bool prepareThumbnail(OverviewStyle style, const View& view);
+    static void paintThumbnail(HDC dc, const Overview& geometry, UINT dpi, COLORREF indicator,
+                               const PixelBuffer& source);
     bool present();
     void paint(HDC dc, const RECT& client);
     void endDrag();

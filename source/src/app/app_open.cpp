@@ -131,8 +131,9 @@ DecodedPreview readCachedPng(const CachedPngRequest& request, const std::atomic<
 // Resolve the fit once on the decoder thread. GDI and Direct2D can then
 // present identical pixels without resampling at the device handoff.
 std::shared_ptr<const PixelBuffer> startupFit(const Image& image, const PixelBuffer& source, Point canvas) {
-    if (canvas.x <= 0 || canvas.y <= 0 || image.regionDecoder != RegionDecoder::IppStill ||
-        image.animationFrames >= 2 || source.linear || source.bgra.size() > 12 * MiB) return {};
+    if (canvas.x <= 0 || canvas.y <= 0 || source.linear || source.bgra.size() > 12 * MiB) return {};
+    if (!viewerParallelPreview() && (image.regionDecoder != RegionDecoder::IppStill || image.animationFrames >= 2))
+        return {};
     const auto raster = pixelBounds(View{}.bounds(canvas, {static_cast<float>(image.width),
                                                            static_cast<float>(image.height)}));
     if (raster.width() < 1 || raster.height() < 1 || raster.width() >= source.width ||
@@ -351,7 +352,7 @@ void App::resetImageView() {
     savedBeforeWidth_.reset();
     if (borderless_) {
         savedView_ = view_;
-        view_.mode = ZoomMode::Cover;
+        view_.mode = frameLocked_ ? ZoomMode::Fit : ZoomMode::Cover;
     }
 }
 
@@ -397,9 +398,13 @@ void App::open(fs::path file, OpenOptions options) {
     if (entry) request.diskCache = request.cachePngRows = false;
     const bool sameCollection = entry || activeArchive_ ? entry.archive == activeArchive_.archive :
         !current_.empty() && samePath(current_.parent_path(), file.parent_path());
-    // Only a page turn in the same folder may keep the previous presentation.
+    // Keep the last presentation across successive turns in one folder or archive.
     // Its source bitmap still goes through the normal release and cache paths.
-    holdBrowseFrame_ = options.folderIndex && sameCollection && (hasImage() || (loading_ && holdBrowseFrame_));
+    const bool turning = options.folderIndex || (entry && entry.index != activeArchive_.index);
+    // Opening one local file does not imply intent to decode its neighbour.
+    // Start read-ahead on a folder/selection or the first deliberate page turn.
+    if (!options.preserveView) browseAhead_ = turning || !options.buildFolder;
+    holdBrowseFrame_ = turning && sameCollection && (hasImage() || (loading_ && holdBrowseFrame_));
     const auto viewport = canvasSize();
     const bool largeHandoff = viewport.x * viewport.y >= 6 * MiB ||
                               (activeDetail_ && activeDetail_->bytes() > regionByteLimit);
@@ -515,7 +520,12 @@ void App::open(fs::path file, OpenOptions options) {
     // Keep work already decoding the exact image the user just chose.
     if (!previewCache_.adopt(request, cached.has_value()))
         submitForeground({request, std::move(cached)}, options.preserveView);
-    if (!renderer_->ready()) startGraphics();
+    // Revalidate prewarmed devices immediately. A cold, ordinary file open
+    // can display its SDR preview before initializing Direct3D.
+    if (!renderer_->ready() && (!viewerParallelPreview() || graphicsPending_ || preparedGraphics_ ||
+        graphicsPreference_ != GraphicsPreference::LowPower || borderless_ || !firstFrame_ ||
+        view_.mode != ZoomMode::Fit || activeArchive_))
+        startGraphics();
     if (preparedGraphics_) PostMessageW(window, graphicsReady, 0, 0);
     if (!activeArchive_ && options.buildFolder && !samePath(current_.parent_path(), folder_)) {
         folder_ = current_.parent_path();
@@ -563,7 +573,7 @@ void App::submitForeground(PreviewRequest foreground, bool preserveView) {
         foreground.decode.jpegFitHeight = static_cast<unsigned>(size.y);
         foreground.decode.jpegResizeQuickPreview = !prefs_.pixels;
         foreground.quickFit = true;
-        if (!limitedCpu_ && startQuick(false)) {
+        if ((!limitedCpu_ || viewerParallelPreview()) && startQuick(false)) {
             foreground.decode.jpegFitWidth = foreground.decode.jpegFitHeight = 0;
             foreground.decode.jpegResizeQuickPreview = false;
             foreground.quickFit = false;
@@ -741,6 +751,7 @@ void App::applyQuickImage() {
     if (!handoff_.quickPending()) return;
     handoff_.finishQuick();
     if (completed->second.pixels && (completed->second.image.quarterJpegPreview ||
+        completed->second.image.progressiveJpegPreview ||
         (request.photoshopQuickOnly && completed->second.image.photoshopSource == PhotoshopSource::Thumbnail)))
         showQuickImage(std::move(completed->second));
     if (auto failed = handoff_.takeFailure())
@@ -776,18 +787,22 @@ void App::completeImage(CompletedPreview completed) {
     if (quickFitPreview_) {
         const auto& quick = quickFitPreview_->image;
         const auto action = quickFallback(result, quick, !result.pixels && previewFileUnchanged(request.path, quick));
+        // A DC scan may bridge a slow decode, but must not become the fit
+        // texture kept after the complete progressive JPEG has arrived.
+        if (quick.progressiveJpegPreview) quickFitWidth_ = quickFitHeight_ = 0;
         if (action == QuickFallback::UseQuickImage) result = std::move(*quickFitPreview_);
         else if (action == QuickFallback::HideFirstFrame) hideFirstFrame();
     }
     quickFitPreview_.reset();
     if (result.pixels || result.reused) considerReading(result.image, false);
+    if (result.pixels && !renderer_->ready() && !graphicsPending_ && !preparedGraphics_) startGraphics();
     if (shouldWaitForDevice(result, {.pending = graphicsPending_, .prepared = preparedGraphics_.has_value(),
                                      .ready = renderer_->ready()})) {
-        // Small transparent photos often fit at 1:1. There is no resized
-        // startup surface in that case. Reuse the native premultiplied
-        // preview with the same temporary DIB budget and geometry checks.
+        // At 1:1 use the native premultiplied preview with the same DIB
+        // budget and geometry checks as a temporary fit surface.
         bool allowAlpha = result.startupFit != nullptr;
-        if (result.image.alpha && !allowAlpha && result.image.regionDecoder == RegionDecoder::IppStill &&
+        if (result.image.alpha && !allowAlpha &&
+            (viewerParallelPreview() || result.image.regionDecoder == RegionDecoder::IppStill) &&
             view_.mode == ZoomMode::Fit && !result.pixels->linear && result.pixels->bgra.size() <= 4 * MiB &&
             result.pixels->width == result.image.width && result.pixels->height == result.image.height)
             allowAlpha = true;
@@ -835,7 +850,8 @@ void App::beginDropHover() {
     dropCue_ = true;
     if (!hasImage()) layoutCanvasActions();
     invalidateCanvas();
-    if (loading_ || renderer_->ready() || limitedCpu_ || graphicsPreference_ != GraphicsPreference::LowPower) return;
+    if (loading_ || renderer_->ready() || (limitedCpu_ && !viewerParallelPreview()) ||
+        graphicsPreference_ != GraphicsPreference::LowPower) return;
     // A valid file drag is already in the viewer. Use the hover time for
     // device initialization only. Input remains untouched until Drop.
     dropHover_ = true;
@@ -852,7 +868,8 @@ void App::endDropHover() {
         invalidateCanvas();
     }
     if (!std::exchange(dropHover_, false)) return;
-    if (!loading_ && !fileDialogOpen_ && !renderer_->ready()) cancelGraphicsPreparation();
+    if (!loading_ && !fileDialogOpen_ && !renderer_->ready() && !viewerParallelPreview())
+        cancelGraphicsPreparation();
 }
 
 void App::applyGraphics() {
@@ -861,8 +878,11 @@ void App::applyGraphics() {
         graphicsPending_ = false;
         preparedGraphics_ = std::move(completed->second);
     }
-    // A nested window creation loop may deliver graphicsReady before open().
-    if (!renderer_ || (!loading_ && current_.empty() && !IsWindowVisible(window))) return;
+    // A nested creation loop may deliver graphicsReady before open(). Keep
+    // an empty window on GDI until there is a file to present. startGraphics
+    // checks the monitor again before consuming a prewarmed device.
+    if (!renderer_ || (!loading_ && current_.empty() &&
+        (!IsWindowVisible(window) || viewerParallelPreview()))) return;
     if (!preparedGraphics_) return;
     const bool rendererReady = renderer_->ready();
     const bool monitorChanged = loading_ && !rendererReady &&
@@ -913,7 +933,8 @@ void App::commitImage(CompletedPreview completed, bool graphicsAvailable) {
             renderer_->restoreBitmap(std::move(texture->bitmap));
             navigator_->restoreThumbnail(std::move(texture->thumbnail));
         } else if (graphicsAvailable && renderer_->setImage(*result.pixels)) {
-            if (result.startupFit && firstFramePixels_ == result.startupFit && view_.mode == ZoomMode::Fit && !prefs_.pixels)
+            if (image_.animationFrames < 2 && result.startupFit && firstFramePixels_ == result.startupFit &&
+                view_.mode == ZoomMode::Fit && !prefs_.pixels)
                 renderer_->setFitImage(*result.startupFit, view_.bounds(canvasSize(), imageSize()));
             else if (image_.photoshopSource == PhotoshopSource::None && quickFitWidth_ &&
                 firstFramePixels_ && firstFramePixels_ != result.pixels &&
@@ -942,7 +963,10 @@ void App::commitImage(CompletedPreview completed, bool graphicsAvailable) {
         !slideshow_ && !compare_.bitmap && !picks_.filtered && !pendingBrowseSteps_ &&
         (scanning_ || collectionSize() > 1) && canStartWebtoon();
     if (hasImage()) {
-        if (!startChapter) considerReading(image_, true);
+        if (!startChapter) {
+            considerReading(image_, true);
+            if (borderless_ && view_.mode == ZoomMode::Cover) fitBorderlessFrame();
+        }
     } else {
         if (readingCheckPending_ && reading()) endReading();
         readingCheckPending_ = false;
