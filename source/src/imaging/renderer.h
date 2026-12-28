@@ -197,6 +197,7 @@ public:
                compositionViewport_.cx >= rect.right && compositionViewport_.cy >= rect.bottom;
     }
     void hidePresentation();
+    bool waitForResizeCommit() const;
     void setDisplayProfile(std::filesystem::path file);
     void setDisplayColor(DisplayColor color) {
         if (displayColor_ != color) floatFailed_ = false;

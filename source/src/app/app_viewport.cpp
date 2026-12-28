@@ -21,17 +21,21 @@ float zoomSliderScale(int position) {
                                          static_cast<float>(position) / zoomSliderMax);
 }
 
-Clock::duration refreshInterval(HWND window, bool layered, Point viewport) {
+unsigned borderlessFrameLimit(bool layered, Point viewport) {
+    // UpdateLayeredWindow transfers the entire surface even when the visible
+    // source changes by one pixel. Coalesce large readbacks at 60 Hz.
+    return layered && viewport.x * viewport.y >= 1024 * 1024 ? 60 : 120;
+}
+
+Clock::duration refreshInterval(HWND window, unsigned limit = 0) {
     MONITORINFOEXW monitor{};
     monitor.cbSize = sizeof(monitor);
     DEVMODEW mode{};
     mode.dmSize = sizeof(mode);
     const bool known = GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &monitor) &&
         EnumDisplaySettingsW(monitor.szDevice, ENUM_CURRENT_SETTINGS, &mode) && mode.dmDisplayFrequency > 1;
-    // UpdateLayeredWindow transfers the entire surface even when the visible
-    // source changes by one pixel. Coalesce large readbacks at 60 Hz.
-    const unsigned limit = layered && viewport.x * viewport.y >= 1024 * 1024 ? 60 : 120;
-    const unsigned hz = std::min<unsigned>(known ? mode.dmDisplayFrequency : 60, limit);
+    unsigned hz = known ? mode.dmDisplayFrequency : 60;
+    if (limit) hz = std::min(hz, limit);
     return std::chrono::duration_cast<Clock::duration>(std::chrono::seconds(1)) / hz;
 }
 } // namespace
@@ -39,35 +43,26 @@ Clock::duration refreshInterval(HWND window, bool layered, Point viewport) {
 void App::advanceWheelZoom(Clock::time_point now) {
     using namespace std::chrono;
     auto& motion = *wheelZoom_;
-    // Start the final crop while the interpolation is still visible. A
-    // following wheel tick replaces the target, never the interpolated view.
-    const bool still = image_.regionDecoder == RegionDecoder::IppStill && !reading();
-    const auto duration = still ? milliseconds(26) : milliseconds(30);
     const auto elapsed = now - motion.start;
-    if (elapsed >= duration) {
+    if (elapsed >= motion.duration) {
         wheelZoom_.reset();
-        // A notch finishes before the next one arrives. Present its final transform,
-        // but leave the progressive JPEG crop to the gesture's idle timer.
-        if (deferProgressiveDetail()) {
-            invalidateCanvas();
-            return;
-        }
-        // Do not leave a finished zoom using the moving filter until the
-        // unrelated pan/resize idle timer fires.
-        if (!dragging_ && !liveResize_) finishViewMotion();
+        if (dragging_ || liveResize_) return;
+        if (viewInMotion()) finishViewMotion();
+        else scheduleDetail(); // Small images and animations skip the motion timer.
         return;
     }
+    // Keep the speed steady through closely spaced ticks. Brake to a stop
+    // over the last third only if no new destination arrives.
+    const float phase = duration<float>(elapsed).count() / duration<float>(motion.duration).count();
+    const float t = phase < 2.f / 3 ? 1.2f * phase : 1.f - 1.8f * (1.f - phase) * (1.f - phase);
     // The same fraction for scale and pan keeps the cursor's image point
     // stationary. bounds() applies the usual constraints at the canvas edges.
-    const float t = std::chrono::duration<float>(elapsed).count() / std::chrono::duration<float>(duration).count();
     auto& frame = motion.frame;
     frame.manualScale = std::lerp(motion.from.manualScale, view_.manualScale, t);
     frame.pan.x = std::lerp(motion.from.pan.x, view_.pan.x, t);
     frame.pan.y = std::lerp(motion.from.pan.y, view_.pan.y, t);
-    motion.next = std::min(motion.start + duration, now + microseconds(8333));
-    if (!expensivePngDetail() && !deferProgressiveDetail() &&
-        elapsed >= milliseconds(13) && pendingDetail_ && !pendingDetail_->submittedAt &&
-        !dragging_ && !liveResize_) requestDetail();
+    motion.sampled = now;
+    if (now >= motion.next) motion.next = std::min(motion.start + motion.duration, now + motion.interval);
 }
 
 void App::advanceFrameZoom(Clock::time_point now) {
@@ -97,7 +92,8 @@ void App::advanceFrameZoom(Clock::time_point now) {
     if (published && !final) ValidateRect(window, nullptr);
 }
 
-void App::zoom(float multiplier, Point point, bool wheelInput) {
+void App::zoom(float multiplier, Point point, int wheelDelta) {
+    const bool wheelInput = wheelDelta != 0;
     resizeZoomStart_.reset();
     if (!hasImage() && !firstFramePixels_) return;
     if (readingLocked_) { invalidateBar(); return; }
@@ -127,7 +123,7 @@ void App::zoom(float multiplier, Point point, bool wheelInput) {
     bool published = false;
     View from = displayView();
     const bool animate = !borderless_ && wheelInput && !reading() && !loading_ && !firstFramePixels_ && !liveResize_ &&
-        !dragging_ && !movingOverview_ && image_.animationFrames < 2 && !IsIconic(window);
+        !dragging_ && !movingOverview_ && !IsIconic(window);
     beginViewMotion();
     if (follow && !reading()) {
         const float old = view_.scale(viewport, source);
@@ -148,7 +144,7 @@ void App::zoom(float multiplier, Point point, bool wheelInput) {
             if (frameZoom_ && frameZoom_->screen.x == location.x && frameZoom_->screen.y == location.y)
                 pixel = frameZoom_->pixel;
             const auto interval = frameZoom_ ? frameZoom_->interval :
-                refreshInterval(window, renderer_->transparent(), viewport);
+                refreshInterval(window, borderlessFrameLimit(renderer_->transparent(), viewport));
             const auto due = frameZoom_ ? std::max(now, frameZoom_->next) : now;
             ensureFrameTimer();
             cancelDetailRequest();
@@ -167,26 +163,42 @@ void App::zoom(float multiplier, Point point, bool wheelInput) {
         if (follow) fitBorderlessFrame();
     }
     if (reading()) layoutReadingHint();
-    // A burst below 1:1 crosses several different resampling densities. Draw
-    // every new transform immediately but let consecutive ticks share one crop.
+    if (animate) {
+        from.manualScale = from.scale(viewport, source);
+        from.clamp(viewport, source);
+        if (from.manualScale != view_.manualScale) {
+            const bool zoomIn = multiplier > 1;
+            const bool continuing = wheelZoom_ && wheelZoom_->zoomIn == zoomIn;
+            const auto interval = wheelZoom_ ? wheelZoom_->interval : refreshInterval(window);
+            // Give the first tick and reversals a visible response on input.
+            // Sub-frame deltas share a deadline and consume elapsed time only once.
+            const auto lead = continuing ? std::min(now - wheelZoom_->sampled, interval) : std::chrono::milliseconds(8);
+            const auto next = continuing ? wheelZoom_->next : now;
+            // A coalesced multi-notch message already represents a burst.
+            // Leave time for the final full-resolution crop after a large jump.
+            const UINT durationMs = std::abs(wheelDelta) > WHEEL_DELTA ? 88 :
+                continuing ? (rapid ? 100 : 140) : 120;
+            ensureFrameTimer();
+            if (!wheelZoom_) SetTimer(window, wheelFallbackTimer, 16, nullptr);
+            refresh(std::nullopt, from.mode != ZoomMode::Manual);
+            wheelZoom_ = WheelZoom{from, view_, now - lead, now, next,
+                                   std::chrono::milliseconds(durationMs), interval, zoomIn};
+            wheelFramePending_ = true;
+            advanceWheelZoom(now);
+            if (!continuing) {
+                UpdateWindow(canvasWindow());
+                if (InSendMessage()) PostMessageW(window, WM_NULL, 0, 0);
+            }
+            return;
+        }
+    }
     const bool resampling = image_.regionDecoder == RegionDecoder::IppStill &&
         view_.mode == ZoomMode::Manual && view_.manualScale < 1;
     const bool jpeg = image_.regionDecoder == RegionDecoder::Jpeg;
     const UINT delay = rapid ? (expensivePngDetail() ? 50 : (resampling || jpeg) ? 20 : 0) : 0;
-    // Once manual mode is selected the next wheel tick changes only the scale.
-    refresh(delay, !(animate && rapid && from.mode == ZoomMode::Manual));
+    refresh(delay);
     if (published) ValidateRect(window, nullptr);
     else if (follow && !loading_ && !firstFramePixels_) UpdateWindow(canvasWindow());
-    if (animate) {
-        from.manualScale = from.scale(viewport, source);
-        from.clamp(viewport, source);
-        if (from.manualScale == view_.manualScale) return;
-        ensureFrameTimer();
-        // Move on the input paint. A later tick starts from the displayed frame.
-        wheelZoom_ = WheelZoom{from, view_, now - std::chrono::milliseconds(3), now};
-        wheelFramePending_ = true;
-        advanceWheelZoom(now);
-    }
 }
 
 void App::setMode(ZoomMode mode) {
@@ -252,7 +264,7 @@ void App::wheel(int delta, bool ctrl, Point point) {
             else cancelQueuedBrowse();
         }
     } else {
-        zoom(std::pow(1.0f + prefs_.wheelZoomPercent / 100.0f, static_cast<float>(delta) / WHEEL_DELTA), point, true);
+        zoom(std::pow(1.0f + prefs_.wheelZoomPercent / 100.0f, static_cast<float>(delta) / WHEEL_DELTA), point, delta);
     }
 }
 
@@ -529,11 +541,12 @@ void App::panChanged() {
     // Clamp every input delta, but plan crops and redraw only once per display interval.
     if (firstPan || panInterval_ == Clock::duration::zero()) {
         ensureFrameTimer();
-        panInterval_ = refreshInterval(window, renderer_->transparent(), canvasSize());
+        panInterval_ = refreshInterval(window, borderless_ ? borderlessFrameLimit(renderer_->transparent(), canvasSize()) : 0);
     }
     const auto now = Clock::now();
     if (firstPan || now >= nextPanFrame_) {
         presentPanFrame(now);
+        if (firstPan && !borderless_) UpdateWindow(canvasWindow());
     } else if (!std::exchange(panPending_, true) && InSendMessage()) {
         PostMessageW(window, WM_NULL, 0, 0); // Wake GetMessage for synchronous input.
     }

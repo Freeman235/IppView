@@ -462,14 +462,15 @@ void App::layoutResizeChrome() {
     }
 }
 
-void App::refresh(UINT detailDelay, bool repaintButtons) {
+void App::refresh(std::optional<UINT> detailDelay, bool repaintButtons) {
     if (!resizingToPicture_) frameZoom_.reset();
     wheelZoom_.reset();
     if (inWebtoon()) {
         syncWebtoonGeometry();
         syncWebtoonPosition();
     } else updateEdgeTargets();
-    if (!liveResize_) scheduleDetail(detailDelay);
+    if (!detailDelay) cancelDetailRequest();
+    else if (!liveResize_) scheduleDetail(*detailDelay);
     syncNavigator();
     invalidateBar();
     invalidateCanvas();
@@ -959,7 +960,18 @@ void App::beginResize() {
     resizeFocus_ = GetFocus();
 }
 
+bool App::paintResizeBackdrop(HDC dc) const {
+    if (!resizeBackdrop_ || !hasImage()) return false;
+    const RECT source = *resizeBackdrop_;
+    RECT client{};
+    if (!GetClientRect(canvas, &client) || client.right != source.right - source.left ||
+        client.bottom != source.bottom - source.top) return false;
+    return BitBlt(dc, 0, 0, client.right, client.bottom, roundedDragFrame_.dc,
+                  source.left, source.top, SRCCOPY) != FALSE;
+}
+
 void App::restoreResizeFrame() {
+    const auto lastCanvas = roundedDragCanvasSize_;
     roundedDragCanvasSize_.reset();
     if (renderer_) renderer_->endResize();
     if (!std::exchange(roundedDragActive_, false)) {
@@ -967,17 +979,26 @@ void App::restoreResizeFrame() {
         return;
     }
     submittingRoundedDrag_ = true;
-    // Leave the last complete layered frame in place until the regular
-    // child swap chain has presented the final size. Otherwise its pre-drag
-    // contents can appear at the new origin for one compositor interval.
+    // The layered HWND and the child visual have different backing stores.
+    // Seed the child's GDI surface with the exact last image, grip and scrollbar
+    // while USER32 rebuilds the window redirection surface on the style change.
+    if (lastCanvas && hasImage()) {
+        const RECT source{1, 1 + captionHeight_, 1 + static_cast<LONG>(lastCanvas->x),
+                          1 + captionHeight_ + static_cast<LONG>(lastCanvas->y)};
+        if (source.right <= roundedDragFrame_.width && source.bottom <= roundedDragFrame_.height)
+            resizeBackdrop_ = source;
+    }
     layout(true);
-    if (hasImage() && renderer_) drawCanvas();
     ShowWindow(canvas, SW_SHOWNA);
     if (dragToolbarVisible_) ShowWindow(bar_, SW_SHOWNA);
     layoutResizeChrome();
     UpdateWindow(canvas);
+    const auto present = [this] {
+        return !hasImage() || (drawCanvas() && renderer_->waitForResizeCommit());
+    };
+    const bool ready = present();
     GdiFlush();
-    DwmFlush();
+    const bool flushed = SUCCEEDED(DwmFlush());
     endLayeredChromeResize(window);
     // The first ordinary frame needs the button pixels too. The usual
     // DCX_CLIPCHILDREN would leave holes until the individual WM_PAINTs.
@@ -992,10 +1013,15 @@ void App::restoreResizeFrame() {
             }
         }
     }
-    roundedDragFrame_.clear();
     submittingRoundedDrag_ = false;
     RedrawWindow(window, nullptr, nullptr, RDW_FRAME | RDW_INVALIDATE | RDW_UPDATENOW | RDW_NOERASE | RDW_ALLCHILDREN);
     GdiFlush();
+    // A child can be occluded while its parent is layered. Retry with the
+    // final, visible HWND before relinquishing the bitmap to normal painting.
+    if ((!ready || !flushed || (renderer_ && !renderer_->composed())) && !present()) invalidateCanvas();
+    DwmFlush();
+    resizeBackdrop_.reset();
+    roundedDragFrame_.clear();
     onWindowPosition(0);
 }
 

@@ -3,6 +3,7 @@
 #include "ui_font.h"
 #include "window_activation.h"
 #include <commctrl.h>
+#include <dwmapi.h>
 #include <numbers>
 #include <windowsx.h>
 
@@ -108,7 +109,10 @@ void App::layoutReadingHint() {
 
     // A child follows the old client origin until its own SetWindowPos.
     // During sizing, keep the strip at its screen anchor across both moves.
-    const bool floating = renderer_->transparent() || sizingFrame_;
+    // The canvas is still hidden while its final layout is restored. Keep the
+    // popup until the child can actually be composited over a visible canvas.
+    const bool floating = renderer_->transparent() || sizingFrame_ ||
+                          (submittingRoundedDrag_ && readingActivePanel_ == readingPopup_);
     HWND& parent = floating ? readingPopup_ : readingPanel_;
     const HWND other = floating ? readingPanel_ : readingPopup_;
     if (!parent) {
@@ -120,7 +124,7 @@ void App::layoutReadingHint() {
         SetWindowSubclass(parent, readingPopupProc, 1, reinterpret_cast<DWORD_PTR>(this));
     }
     readingActivePanel_ = parent;
-    if (other && IsWindowVisible(other)) ShowWindow(other, SW_HIDE);
+    const bool switching = other && IsWindowVisible(other);
     positionReadingPanel(parent, bounds);
 
     const auto place = [&](HWND button, int left, bool visible, int span = 28) {
@@ -152,6 +156,12 @@ void App::layoutReadingHint() {
     place(readingButtons_.exit, readingGroupStart_ + exitLeft, controls);
     EnableWindow(readingButtons_.width, !readingLocked_);
     if (readingExpanded_) presentReadingOverlay(parent, readingBodyAlpha_);
+    if (switching) {
+        // Both layered surfaces retain their own pixels. Let DWM pick up the
+        // new one before retiring the previous one, only at the two handoffs.
+        if (readingExpanded_ && IsWindowVisible(parent)) DwmFlush();
+        ShowWindow(other, SW_HIDE);
+    }
     updateReadingUi();
 }
 

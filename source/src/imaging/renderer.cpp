@@ -256,10 +256,10 @@ bool Renderer::restoreCompositionRoot() {
 }
 
 bool Renderer::presentComposed(SIZE viewport) {
-    if (pan_.root) {
-        // WARP queues the settled image asynchronously. Switching the visual
-        // first can expose the swap chain's last pre-drag frame. Wait only on
-        // this handoff, never on individual mouse moves.
+    if (pan_.root || (compositionVisible_ && compositionContentDirty_)) {
+        // Present queues the new image asynchronously. A freshly allocated
+        // chain has no previous frame if DWM switches content first. Fence
+        // only visual replacements, including the final shrink after sizing.
         ComPtr<IDXGIDevice2> device;
         if (SUCCEEDED(d3d_.As(&device))) {
             if (HANDLE ready = CreateEventW(nullptr, FALSE, FALSE, nullptr)) {
@@ -279,6 +279,13 @@ bool Renderer::presentComposed(SIZE viewport) {
     compositionContentDirty_ = false;
     compositionVisible_ = true;
     return true;
+}
+
+bool Renderer::waitForResizeCommit() const {
+    if (!composed()) return true;
+    RECT client{};
+    return GetClientRect(canvas_, &client) && compositionCovers(client) &&
+           SUCCEEDED(composition_->WaitForCommitCompletion());
 }
 
 void Renderer::hidePresentation() {
@@ -1388,7 +1395,12 @@ bool Renderer::drawFrame(const View& view, Point image, const CanvasAppearance& 
     // Present and a DComp scale change can reach the desktop on different
     // frames. Keep a 1:1 visual while sizing and let the child HWND clip it.
     // Grow in blocks only on the axes that run out of room.
-    const bool nativeSize = appearance.sizingFrame && composed();
+    // Keep a small amount of existing headroom instead of replacing a live
+    // visual just to discard padding at mouse-up. The child clips at 1:1.
+    // Two BGRA buffers may retain at most 2 MiB extra, never for HDR.
+    const bool reuse = !floating && width_ >= w && height_ >= h && (width_ != w || height_ != h) &&
+        std::uint64_t{width_} * height_ - std::uint64_t{w} * h <= 256u * 1024;
+    const bool nativeSize = composed() && (appearance.sizingFrame || reuse);
     const bool keepBuffers = appearance.liveResize && !nativeSize && !appearance.comparison &&
                              !transparent() && width_ && height_;
     auto target = D2D1::SizeU(w, h);

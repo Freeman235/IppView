@@ -239,9 +239,10 @@ float App::previewDensity() const {
 }
 
 bool App::expensivePngDetail() const {
-    constexpr std::uint64_t largeImageBytes = 64ull * 1024 * 1024;
+    // A viewport-sized preview already covers the gesture. Even a 4K PNG
+    // can spend an entire input interval reconstructing a superseded crop.
     return limitedCpu_ && image_.regionDecoder == RegionDecoder::Png &&
-           static_cast<std::uint64_t>(image_.width) * image_.height * 4 > largeImageBytes;
+           static_cast<std::uint64_t>(image_.width) * image_.height >= 8 * MiB;
 }
 
 void App::beginViewMotion() {
@@ -258,6 +259,7 @@ void App::beginViewMotion() {
     } else if ((!borderless_ && static_cast<std::uint64_t>(image_.width) * image_.height < 8 * MiB) ||
                !SetTimer(window, viewMotionTimer, viewMotionIdleMs, nullptr)) return;
     detailBlendStart_ = {};
+    if (!viewInMotion()) cpuBudget_.setInteractive(true);
     viewMotionUntil_ = captured ? Clock::time_point::max() :
         Clock::now() + std::chrono::milliseconds(viewMotionIdleMs);
 }
@@ -270,6 +272,7 @@ bool App::cancelViewMotion() {
     if (panHeld() && isPhotoshopReading()) renderer_->releaseReadingPair();
     KillTimer(window, viewMotionTimer);
     viewMotionUntil_ = {};
+    cpuBudget_.setInteractive(false);
     lastDetailView_.reset();
     return true;
 }

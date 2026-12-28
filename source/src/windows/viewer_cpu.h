@@ -8,16 +8,35 @@
 
 namespace ippview::viewer {
 
-// A 4% ceiling on a 24-logical-processor machine represents 0.96 of one
-// processor on every machine. The job API uses hundredths of a percent.
+// The sustained reference on the 24-thread test machine is 0.96 core.
+// The job API uses hundredths of a percent of the entire machine.
 constexpr DWORD viewerCpuRate(DWORD processors) {
     return std::max<DWORD>(1, 400 * 24 / std::max<DWORD>(1, processors));
 }
 static_assert(viewerCpuRate(24) == 400 && viewerCpuRate(8) == 1200 && viewerCpuRate(32) == 300);
 
+inline JOBOBJECT_CPU_RATE_CONTROL_INFORMATION viewerQuota(DWORD processors, bool interacting) {
+    JOBOBJECT_CPU_RATE_CONTROL_INFORMATION cap{};
+    cap.ControlFlags = JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP;
+    const DWORD full = viewerCpuRate(processors);
+    cap.CpuRate = interacting ? full : std::max<DWORD>(1, full * 2 / 3);
+    return cap;
+}
+
 struct ViewerCpuBudget {
     WinHandle job;
     DWORD processors{}, rate{}, error{}, allowed{};
+
+    // Reuse the existing job. Do not change affinity, wake a polling thread,
+    // or reprogram the scheduler for every pointer message.
+    void setInteractive(bool active) {
+        if (!rate) return;
+        auto cap = viewerQuota(processors, active);
+        if (cap.CpuRate == rate) return;
+        if (SetInformationJobObject(job.get(), JobObjectCpuRateControlInformation, &cap, sizeof(cap)))
+            rate = cap.CpuRate;
+        else error = GetLastError();
+    }
 };
 
 
@@ -79,12 +98,8 @@ inline ViewerCpuBudget limitViewerCpu() {
     basic.LimitFlags = JOB_OBJECT_LIMIT_AFFINITY | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK;
     basic.Affinity = cpu | peer;
 
-    // Two short jobs may overlap (device creation and decode, or input and
-    // drawing). Both draw from ONE hard quota. Leave headroom for a rolling
-    // second straddling multiple Windows scheduling periods.
-    JOBOBJECT_CPU_RATE_CONTROL_INFORMATION cap{};
-    cap.ControlFlags = JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP;
-    cap.CpuRate = std::max<DWORD>(1, viewerCpuRate(budget.processors) * 2 / 3);
+    // Keep background work below the interactive budget.
+    auto cap = viewerQuota(budget.processors, false);
     budget.job.reset(CreateJobObjectW(nullptr, nullptr));
     if (budget.job &&
         SetInformationJobObject(budget.job.get(), JobObjectExtendedLimitInformation, &limits, sizeof(limits)) &&

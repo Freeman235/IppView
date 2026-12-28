@@ -167,7 +167,7 @@ UpdateError UpdateSession::simulate(UpdateAction action) {
     }
     if (fixture_ != SmokeUpdate::Available) return UpdateError::Timeout;
     if (action == UpdateAction::Check) {
-        checked_.version = L"0.5.16";
+        checked_.version = L"0.5.17";
         checked_.notes = L"修复部分渐进式 JPEG 大图无法打开的问题。";
         checked_.bytes = 8700000;
     }

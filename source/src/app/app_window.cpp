@@ -147,8 +147,19 @@ void App::onTimer(UINT_PTR id) {
         startVision(false, false);
         break;
     case detailTimer: requestDetail(); break;
+    case wheelFallbackTimer: {
+        // Nested Windows message loops can dispatch input without returning
+        // to nextMessage(). Only advance an overdue frame in that case.
+        const auto now = Clock::now();
+        if (wheelZoom_ && now >= wheelZoom_->next) {
+            advanceWheelZoom(now);
+            invalidateCanvas();
+        }
+        if (!wheelZoom_) KillTimer(window, wheelFallbackTimer);
+        break;
+    }
     case viewMotionTimer:
-        if (!frameZoom_ && Clock::now() >= viewMotionUntil_) finishViewMotion();
+        if (!frameZoom_ && !wheelZoom_ && Clock::now() >= viewMotionUntil_) finishViewMotion();
         break;
     case smokeTimer: checkSmoke(); break;
     case animationTimer: animateCanvas(); break;
@@ -718,11 +729,12 @@ LRESULT CALLBACK App::canvasProc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) 
             return HTTRANSPARENT;
         break;
     case WM_SIZE:
-        if (needsBackdrop()) RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ERASENOW);
+        if (needsBackdrop() && !self->resizeBackdrop_)
+            RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ERASENOW);
         else InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
     case WM_ERASEBKGND:
-        if (needsBackdrop()) {
+        if (needsBackdrop() && !self->paintResizeBackdrop(reinterpret_cast<HDC>(wp))) {
             RECT client{};
             GetClientRect(hwnd, &client);
             fill(reinterpret_cast<HDC>(wp), client, self->colors_.canvas);
@@ -731,6 +743,10 @@ LRESULT CALLBACK App::canvasProc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) 
     case WM_PAINT: {
         PAINTSTRUCT paint{};
         HDC dc = BeginPaint(hwnd, &paint);
+        if (self->paintResizeBackdrop(dc)) {
+            EndPaint(hwnd, &paint);
+            return 0;
+        }
         // The opaque visual already covers this area while panning. Only
         // initialize the GDI backing surface for new or exposed canvas areas.
         if (needsBackdrop() && !self->renderer_->compositionCovers(paint.rcPaint))

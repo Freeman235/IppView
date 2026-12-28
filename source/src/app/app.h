@@ -456,7 +456,9 @@ private:
     // so dropped frames never change a later anchor or request extra crops.
     struct WheelZoom {
         View from, frame;
-        Clock::time_point start, next;
+        Clock::time_point start, sampled, next;
+        Clock::duration duration, interval;
+        bool zoomIn;
     };
     std::optional<WheelZoom> wheelZoom_;
     // A borderless wheel gesture moves the window as well as the picture.
@@ -774,7 +776,7 @@ private:
     void preloadAdjacent();
     const View& displayView() const { return wheelZoom_ ? wheelZoom_->frame : view_; }
     void advanceWheelZoom(Clock::time_point now);
-    void zoom(float multiplier, Point point, bool wheelInput = false);
+    void zoom(float multiplier, Point point, int wheelDelta = 0);
     void setMode(ZoomMode mode);
     void toggleFullscreen();
     void toggleBorderless();
@@ -793,6 +795,8 @@ private:
     void paintCaption(HDC dc, int proposedWidth = 0);
     bool presentRoundedDrag(const RECT& bounds);
     ChromeSurface roundedDragFrame_;
+    std::optional<RECT> resizeBackdrop_;
+    bool paintResizeBackdrop(HDC dc) const;
     void restoreResizeFrame();
     void scaleWithWindow(Point before, Point after);
     bool dragFallback_{};
@@ -842,7 +846,8 @@ private:
     void onSize(WPARAM sizeType);
     void onTimer(UINT_PTR id);
     void shutdown();
-    void refresh(UINT detailDelay = 0, bool repaintButtons = true);
+    // An animated zoom owns its final crop. Other refreshes may request a timed crop.
+    void refresh(std::optional<UINT> detailDelay = 0, bool repaintButtons = true);
     void viewportChanged();
     void resetImageView();
     void cancelPreload();
