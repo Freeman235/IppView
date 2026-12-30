@@ -1,0 +1,161 @@
+name: Build IppView (Windows x64)
+
+on:
+  push:
+    branches:
+      - 'build/**'
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: Build ${{ matrix.edition }} x64
+    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        edition: [Win11, Win10]
+
+    env:
+      VSLANG: '1033'
+      VCPKG_TRIPLET: x64-windows-static
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up MSVC x64 developer environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Cache vcpkg binary archives
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}\vcpkg-bincache
+          key: vcpkg-bincache-${{ runner.os }}-x64-static-v1
+
+      - name: Install static x64 dependencies via vcpkg
+        shell: pwsh
+        run: |
+          $cacheDir = Join-Path $env:RUNNER_TEMP "vcpkg-bincache"
+          New-Item -ItemType Directory -Force -Path $cacheDir | Out-Null
+          $env:VCPKG_DEFAULT_BINARY_CACHE = $cacheDir
+          $vcpkg = Join-Path $env:VCPKG_INSTALLATION_ROOT "vcpkg.exe"
+          if (-not (Test-Path $vcpkg)) {
+            throw "vcpkg not found at $vcpkg"
+          }
+          & $vcpkg install --triplet $env:VCPKG_TRIPLET `
+            "libarchive[core,lzma]" `
+            "libjpeg-turbo" `
+            "libpng" `
+            "zlib" `
+            "libwebp" `
+            "lcms"
+          if ($LASTEXITCODE -ne 0) {
+            throw "vcpkg install failed with exit code $LASTEXITCODE"
+          }
+
+      - name: Prepare codec library aliases and CMake paths
+        shell: pwsh
+        run: |
+          $root = Join-Path $env:VCPKG_INSTALLATION_ROOT "installed\$env:VCPKG_TRIPLET"
+          $libDir = Join-Path $root "lib"
+          $incDir = Join-Path $root "include"
+
+          Write-Host "Installed libs:"
+          Get-ChildItem $libDir -Filter "*.lib" | Select-Object -ExpandProperty Name | Sort-Object | Write-Host
+
+          $aliasDir = Join-Path $env:RUNNER_TEMP "ippview-sdk\codec\lib"
+          New-Item -ItemType Directory -Force -Path $aliasDir | Out-Null
+          $aliasInc = Join-Path $env:RUNNER_TEMP "ippview-sdk\codec\include"
+          if (Test-Path $aliasInc) { Remove-Item -Recurse -Force $aliasInc }
+          New-Item -ItemType Junction -Path $aliasInc -Target $incDir | Out-Null
+
+          function Find-And-Copy($candidates, $destName) {
+            foreach ($name in $candidates) {
+              $src = Join-Path $libDir $name
+              if (Test-Path $src) {
+                $dst = Join-Path $aliasDir $destName
+                Copy-Item -Force $src $dst
+                Write-Host "Mapped $name -> $destName"
+                return
+              }
+            }
+            throw "Could not find any of [$($candidates -join ', ')] in $libDir"
+          }
+
+          Find-And-Copy @("jpeg-static.lib", "jpeg.lib") "jpeg-static.lib"
+          Find-And-Copy @("libpng16_static.lib", "libpng16.lib") "libpng16_static.lib"
+          Find-And-Copy @("zlibstatic.lib", "zlib.lib", "zs.lib") "zlibstatic.lib"
+
+          $archiveLib = @("archive_static.lib", "archive.lib") |
+            ForEach-Object { Join-Path $libDir $_ } |
+            Where-Object { Test-Path $_ } |
+            Select-Object -First 1
+          if (-not $archiveLib) { throw "Could not find static libarchive in $libDir" }
+
+          $lzmaLib = @("lzma.lib", "liblzma.lib") |
+            ForEach-Object { Join-Path $libDir $_ } |
+            Where-Object { Test-Path $_ } |
+            Select-Object -First 1
+          if (-not $lzmaLib) { throw "Could not find static lzma in $libDir" }
+
+          $codecRoot = Join-Path $env:RUNNER_TEMP "ippview-sdk\codec"
+          "IPPVIEW_LIBARCHIVE_HEADERS=$incDir" >> $env:GITHUB_ENV
+          "IPPVIEW_LIBARCHIVE_STATIC=$archiveLib" >> $env:GITHUB_ENV
+          "IPPVIEW_LIBARCHIVE_LZMA=$lzmaLib" >> $env:GITHUB_ENV
+          "IPPVIEW_CODEC_ROOT=$codecRoot" >> $env:GITHUB_ENV
+          "IPPVIEW_WEBP_ROOT=$root" >> $env:GITHUB_ENV
+          "IPPVIEW_LCMS_ROOT=$root" >> $env:GITHUB_ENV
+
+      - name: Configure with CMake and Ninja
+        shell: cmd
+        run: |
+          cmake -S source -B "%RUNNER_TEMP%\ippview-build-${{ matrix.edition }}" -G Ninja ^
+            -DCMAKE_BUILD_TYPE=Release ^
+            -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded ^
+            -DIPPVIEW_EDITION=${{ matrix.edition }} ^
+            -DIPPVIEW_LIBARCHIVE_HEADERS="%IPPVIEW_LIBARCHIVE_HEADERS%" ^
+            -DIPPVIEW_LIBARCHIVE_STATIC="%IPPVIEW_LIBARCHIVE_STATIC%" ^
+            -DIPPVIEW_LIBARCHIVE_LZMA="%IPPVIEW_LIBARCHIVE_LZMA%" ^
+            -DIPPVIEW_CODEC_ROOT="%IPPVIEW_CODEC_ROOT%" ^
+            -DIPPVIEW_WEBP_ROOT="%IPPVIEW_WEBP_ROOT%" ^
+            -DIPPVIEW_LCMS_ROOT="%IPPVIEW_LCMS_ROOT%" ^
+            -DIPPVIEW_ENABLE_QR=ON
+
+      - name: Build ippview
+        shell: cmd
+        run: |
+          cmake --build "%RUNNER_TEMP%\ippview-build-${{ matrix.edition }}" --target ippview --parallel
+
+      - name: Stage portable package
+        shell: pwsh
+        run: |
+          $buildDir = Join-Path $env:RUNNER_TEMP "ippview-build-${{ matrix.edition }}"
+          $stageDir = Join-Path $env:RUNNER_TEMP "ippview-stage-${{ matrix.edition }}"
+          cmake --install $buildDir --prefix $stageDir
+          if ($LASTEXITCODE -ne 0) { throw "cmake --install failed" }
+
+          New-Item -ItemType Directory -Force -Path (Join-Path $stageDir "codecs") | Out-Null
+          Copy-Item -Force "build-kit\runtime\x64\portable.flag" (Join-Path $stageDir "portable.flag")
+          Copy-Item -Force "build-kit\runtime\x64\LICENSE" (Join-Path $stageDir "LICENSE")
+
+          $env:GOOS = "windows"
+          $env:GOARCH = "amd64"
+          $env:CGO_ENABLED = "0"
+          Push-Location "source\components\archive-reader"
+          try {
+            go build -mod=readonly -trimpath -ldflags="-s -w" -o (Join-Path $stageDir "codecs\ippview-archive-reader.exe") .
+            if ($LASTEXITCODE -ne 0) { throw "go build failed" }
+          } finally {
+            Pop-Location
+          }
+
+          Get-ChildItem -Recurse $stageDir | Select-Object FullName, Length
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: IppView-${{ matrix.edition }}-x64
+          path: ${{ runner.temp }}\ippview-stage-${{ matrix.edition }}
+          if-no-files-found: error
