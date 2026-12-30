@@ -607,6 +607,22 @@ LRESULT CALLBACK captionProc(HWND window, UINT message, WPARAM wp, LPARAM lp, UI
     case WM_EXITSIZEMOVE:
         state.sizing = false;
         break;
+    case WM_WINDOWPOSCHANGING: {
+        auto& pos = *reinterpret_cast<WINDOWPOS*>(lp);
+        if (!IsIconic(window) && IsZoomed(window) &&
+            !(pos.flags & (SWP_NOSIZE | SWP_NOMOVE | SWP_HIDEWINDOW))) {
+            const RECT proposed{pos.x, pos.y, pos.x + pos.cx, pos.y + pos.cy};
+            MONITORINFO monitor{sizeof(MONITORINFO)};
+            if (GetMonitorInfoW(MonitorFromRect(&proposed, MONITOR_DEFAULTTONEAREST), &monitor)) {
+                const RECT work = maximizedWorkArea(monitor);
+                pos.x = work.left;
+                pos.y = work.top;
+                pos.cx = work.right - work.left;
+                pos.cy = work.bottom - work.top;
+            }
+        }
+        break;
+    }
     case WM_GETMINMAXINFO: {
         const auto result = DefSubclassProc(window, message, wp, lp);
         auto& info = *reinterpret_cast<MINMAXINFO*>(lp);

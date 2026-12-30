@@ -1129,7 +1129,14 @@ void App::onWindowPosition(UINT flags) {
 }
 
 void App::onDisplayChange() {
-    if (!IsIconic(window) && !IsZoomed(window) && !MonitorFromWindow(window, MONITOR_DEFAULTTONULL)) {
+    if (!IsIconic(window) && IsZoomed(window) && !fullscreen_) {
+        MONITORINFO monitor{sizeof(MONITORINFO)};
+        if (GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &monitor)) {
+            const RECT work = maximizedWorkArea(monitor);
+            SetWindowPos(window, nullptr, work.left, work.top, work.right - work.left,
+                         work.bottom - work.top, SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+    } else if (!IsIconic(window) && !IsZoomed(window) && !MonitorFromWindow(window, MONITOR_DEFAULTTONULL)) {
         RECT frame{};
         MONITORINFO monitor{sizeof(MONITORINFO)};
         if (GetWindowRect(window, &frame) &&

@@ -515,6 +515,23 @@ LRESULT App::windowMessage(UINT message, WPARAM wp, LPARAM lp) {
         releasePreloadedNative();
         return 0;
     case WM_SIZE: onSize(wp); return 0;
+    case WM_WINDOWPOSCHANGING: {
+        auto& pos = *reinterpret_cast<WINDOWPOS*>(lp);
+        if (!fullscreen_ && IsZoomed(window) && !IsIconic(window) &&
+            !submittingRoundedDrag_ && !roundedDragActive_ &&
+            !(pos.flags & (SWP_NOSIZE | SWP_NOMOVE | SWP_HIDEWINDOW))) {
+            const RECT proposed{pos.x, pos.y, pos.x + pos.cx, pos.y + pos.cy};
+            MONITORINFO monitor{sizeof(MONITORINFO)};
+            if (GetMonitorInfoW(MonitorFromRect(&proposed, MONITOR_DEFAULTTONEAREST), &monitor)) {
+                const RECT work = maximizedWorkArea(monitor);
+                pos.x = work.left;
+                pos.y = work.top;
+                pos.cx = work.right - work.left;
+                pos.cy = work.bottom - work.top;
+            }
+        }
+        break;
+    }
     case WM_WINDOWPOSCHANGED: {
         const auto result = DefWindowProcW(window, message, wp, lp);
         onWindowPosition(reinterpret_cast<const WINDOWPOS*>(lp)->flags);
@@ -529,6 +546,15 @@ LRESULT App::windowMessage(UINT message, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_SETTINGCHANGE: case WM_THEMECHANGED:
+        if (message == WM_SETTINGCHANGE && wp == SPI_SETWORKAREA &&
+            !fullscreen_ && IsZoomed(window) && !IsIconic(window)) {
+            MONITORINFO monitor{sizeof(MONITORINFO)};
+            if (GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &monitor)) {
+                const RECT work = maximizedWorkArea(monitor);
+                SetWindowPos(window, nullptr, work.left, work.top, work.right - work.left,
+                             work.bottom - work.top, SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+        }
         updateTheme();
         updateDisplayProfile(true);
         updateBorderlessTitle();
