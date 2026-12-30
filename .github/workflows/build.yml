@@ -153,9 +153,163 @@ jobs:
 
           Get-ChildItem -Recurse $stageDir | Select-Object FullName, Length
 
-      - name: Upload build artifact
+      - name: Install Inno Setup 7.1.1 x64
+        shell: pwsh
+        run: |
+          $innoDir = "C:\Tools\Inno7"
+          New-Item -ItemType Directory -Force -Path $innoDir | Out-Null
+          $installer = Join-Path $env:RUNNER_TEMP "innosetup-7.1.1-x64.exe"
+          Invoke-WebRequest -Uri "https://github.com/jrsoftware/issrc/releases/download/is-7_1_1/innosetup-7.1.1-x64.exe" -OutFile $installer
+          $proc = Start-Process -FilePath $installer -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/ALLUSERS","/DIR=$innoDir" -Wait -PassThru
+          if ($proc.ExitCode -ne 0) {
+            throw "Inno Setup installation failed with exit code $($proc.ExitCode)"
+          }
+          $iscc = Join-Path $innoDir "ISCC.exe"
+          if (-not (Test-Path -LiteralPath $iscc)) {
+            throw "ISCC.exe not found at $iscc"
+          }
+          $zhIsl = Join-Path $innoDir "Languages\ChineseSimplified.isl"
+          if (-not (Test-Path -LiteralPath $zhIsl)) {
+            New-Item -ItemType Directory -Force -Path (Split-Path $zhIsl) | Out-Null
+            Invoke-WebRequest -Uri "https://raw.githubusercontent.com/jrsoftware/issrc/is-7_1_1/Files/Languages/ChineseSimplified.isl" -OutFile $zhIsl
+          }
+          Write-Host "Inno Setup ready: $iscc"
+
+      - name: Build Inno Setup installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $edition = '${{ matrix.edition }}'
+          $version = '0.5.16'
+          $repoRoot = (Resolve-Path -LiteralPath '.').Path
+          $stageDir = Join-Path $env:RUNNER_TEMP "ippview-stage-$edition"
+          $workDir = [IO.Directory]::CreateDirectory((Join-Path $env:RUNNER_TEMP "ippview-inno-work-$edition")).FullName
+          $installerOut = [IO.Directory]::CreateDirectory((Join-Path $env:RUNNER_TEMP "ippview-setup-$edition")).FullName
+          $utf8 = [Text.UTF8Encoding]::new($true)
+
+          $retiredLicenses = @(
+            'licenses\LibRaw-0.22.3.tar.gz',
+            'licenses\7-Zip-LICENSE.txt', 'licenses\7zxa-LGPL-2.1.txt', 'licenses\GPL-3.0-for-LGPL-3.0.txt',
+            'licenses\libheif-COPYING.txt', 'licenses\libde265-COPYING.txt',
+            'licenses\dav1d-COPYING.txt', 'licenses\libavif-LICENSE.txt',
+            'licenses\libultrahdr-LICENSE.txt', 'licenses\libultrahdr-Adobe-NOTICE.txt',
+            'licenses\libultrahdr-image_io-LICENSE.txt', 'licenses\libultrahdr-modp_b64-LICENSE.txt'
+          )
+
+          $payload = @('ippview.exe', 'LICENSE', 'THIRD-PARTY-NOTICES.md', 'codecs\ippview-archive-reader.exe')
+          $payload += Get-ChildItem -LiteralPath (Join-Path $stageDir 'licenses') -File -Recurse |
+            ForEach-Object { [IO.Path]::GetRelativePath($stageDir, $_.FullName) } |
+            Where-Object {
+              $_ -notmatch '^(licenses)[\\/](Tesseract|Tessdata-Fast|Leptonica)-LICENSE\.txt$' -and
+              ($_.Replace('/', '\') -notin $retiredLicenses)
+            }
+
+          $files = [ordered]@{}
+          foreach ($relative in $payload) {
+            $files[$relative.Replace('/', '\')] = (Resolve-Path -LiteralPath (Join-Path $stageDir $relative)).Path
+          }
+
+          function Assert-IppViewAmd64([string]$Path) {
+            $reader = [IO.BinaryReader]::new([IO.File]::OpenRead($Path))
+            try {
+              if ($reader.ReadUInt16() -ne 0x5a4d) { throw "Invalid executable $Path" }
+              $reader.BaseStream.Position = 0x3c
+              $reader.BaseStream.Position = $reader.ReadUInt32()
+              if ($reader.ReadUInt32() -ne 0x4550 -or $reader.ReadUInt16() -ne 0x8664) {
+                throw "Only AMD64 executables may be packaged: $Path"
+              }
+            } finally { $reader.Dispose() }
+          }
+          foreach ($file in $files.Values) {
+            if ($file -match '\.(exe|dll)$') { Assert-IppViewAmd64 $file }
+          }
+
+          $sourceList = [Collections.Generic.List[string]]::new()
+          foreach ($relative in $files.Keys) {
+            $parent = [IO.Path]::GetDirectoryName($relative)
+            $to = if ($parent) { '{app}\' + $parent } else { '{app}' }
+            $sourceList.Add('Source: "' + $files[$relative].Replace('{', '{{') + '"; DestDir: "' + $to +
+              '"; DestName: "' + [IO.Path]::GetFileName($relative) + '"; Flags: ignoreversion')
+          }
+
+          $groups = @(
+            'jpg jpeg jpe jfif png apng gif webp bmp dib tif tiff ico svg svgz heic heif hif avif avifs jxl jxr psd tga',
+            'cr2 cr3 nef nrw arw sr2 srf dng raf rw2 orf pef srw ptx rwl 3fr kdc erf mef iiq fff',
+            'psb dds emf wmf jp2 jpf j2k j2c jpc hdr rgbe exr pfm fits fit fts heics heifs hdp wdp cur ani',
+            'qoi pbm pgm ppm pnm pam pcx dcx sgi rgb rgba bw ras sun icns xbm xpm jng mng'
+          )
+          $controls = [Collections.Generic.List[string]]::new()
+          $registry = [Collections.Generic.List[string]]::new()
+          $seen = [Collections.Generic.HashSet[string]]::new()
+          for ($g = 0; $g -lt $groups.Count; $g++) {
+            $names = $groups[$g].Split(' ')
+            if ($names.Count -gt 24) { throw 'Too many formats on one page.' }
+            foreach ($ext in $names) {
+              if ($ext -notmatch '^[a-z0-9]+$' -or !$seen.Add($ext)) { throw "Invalid extension $ext" }
+              $i = $controls.Count
+              $controls.Add("AddFormat($i, $g, '$ext');")
+              $cap = 'Root: HKA; Subkey: "{#Caps}\FileAssociations"; ValueName: ".' + $ext + '"; '
+              $typed = '{#Prog}.' + $ext
+              $key = 'Root: HKA; Subkey: "{#Classes}' + $typed
+              $when = "; Check: UseTyped($i)"
+              $format = switch ($ext) {
+                { $_ -in 'jpg','jpe','jfif' } { 'JPEG' }
+                'tif' { 'TIFF' }
+                default { $ext.ToUpperInvariant() }
+              }
+              $kind = switch ($ext) {
+                'ico' { 'FileIcon' }
+                { $_ -in 'cur','ani' } { 'FileCursor' }
+                default { 'Image' }
+              }
+              $label = 'ValueType: string; ValueData: "' + $format + ' {cm:' + $kind + '}"'
+              $registry.Add($key + '"; ' + $label + $when)
+              $registry.Add($key + '"; ValueName: "FriendlyTypeName"; ' + $label + $when)
+              $registry.Add($key + '\Application"; ValueType: string; ValueName: "ApplicationName"; ValueData: "IppView"' + $when)
+              $registry.Add($key + '\Application"; ValueType: string; ValueName: "ApplicationIcon"; ValueData: """{app}\ippview.exe"",0"' + $when)
+              $registry.Add($key + '\DefaultIcon"; ValueType: expandsz; ValueData: "{code:ShellImageIcon}"' + $when)
+              $registry.Add($key + '\shell\open\command"; ValueType: string; ValueData: """{app}\ippview.exe"" ""%1"""' + $when)
+
+              $handler = '{code:Handler|' + $i + '}'
+              $typeEntry = 'Root: HKA; Subkey: "{#Classes}.' + $ext + '"; '
+              $registry.Add($typeEntry + "Flags: uninsdeletekeyifempty; Check: Selected($i)")
+              $typeEntry += 'ValueName: ""; '
+              $value = 'ValueType: string; ValueData: "' + $handler + '"; '
+              $registry.Add($typeEntry + $value + "Check: Selected($i) and OwnsType('$ext')")
+              $registry.Add($typeEntry + $value + "Flags: createvalueifdoesntexist; Check: Selected($i)")
+              $registry.Add($typeEntry + "Flags: deletevalue dontcreatekey; Check: not Selected($i) and OwnsType('$ext')")
+              $registry.Add($cap + $value + "Flags: uninsdeletevalue; Check: Selected($i)")
+              $registry.Add($cap + "Flags: deletevalue dontcreatekey; Check: not Selected($i)")
+              $open = 'Root: HKA; Subkey: "{#Classes}.' + $ext + '\OpenWithProgids"; ValueName: "'
+              $registry.Add($open + $handler + '"; ValueType: string; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty; Check: Selected(' + $i + ')')
+              $registry.Add($open + '{#Prog}"; Flags: deletevalue dontcreatekey; Check: not UseShared(' + $i + ')')
+              $registry.Add($open + $typed + '"; Flags: deletevalue dontcreatekey; Check: not UseTyped(' + $i + ')')
+            }
+          }
+          if ($seen.Count -ne 86) { throw 'Incorrect extension count.' }
+
+          $defines = @(
+            "/DEdition=$edition",
+            "/DAppIcon=$repoRoot\source\src\resources\ippview-fluent.ico",
+            "/DDestination=$installerOut"
+          )
+          foreach ($entry in @{Payload=$sourceList; RegistryEntries=$registry; Controls=$controls}.GetEnumerator()) {
+            $include = Join-Path $workDir ($entry.Key + '.inc')
+            [IO.File]::WriteAllLines($include, [string[]]$entry.Value, $utf8)
+            $defines += "/D$($entry.Key)=$include"
+          }
+
+          $bundleName = "IppView-$version-$edition-setup-x64"
+          & "C:\Tools\Inno7\ISCC.exe" /Qp @defines "/DBundleName=$bundleName" (Join-Path $repoRoot 'installer\ippview.iss')
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed for $edition." }
+
+          $setupExe = Join-Path $installerOut "$bundleName.exe"
+          Assert-IppViewAmd64 $setupExe
+          Get-Item -LiteralPath $setupExe | Select-Object FullName, Length
+
+      - name: Upload setup installer artifact
         uses: actions/upload-artifact@v4
         with:
-          name: IppView-${{ matrix.edition }}-x64
-          path: ${{ runner.temp }}\ippview-stage-${{ matrix.edition }}
+          name: IppView-${{ matrix.edition }}-x64-setup
+          path: ${{ runner.temp }}\ippview-setup-${{ matrix.edition }}\*.exe
           if-no-files-found: error
