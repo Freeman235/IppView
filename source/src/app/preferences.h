@@ -156,6 +156,7 @@ struct Preferences {
     unsigned readingWindowPercent = 80;
     bool pixels = false;
     bool autoExif = true;
+    bool autoSaveRotate = false;
     bool embeddedIcc = true;
     bool displayIcc = false;
     bool showHdrButton = true;

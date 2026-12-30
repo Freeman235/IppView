@@ -915,23 +915,26 @@ LRESULT App::calculateClientArea(WPARAM wp, LPARAM lp) {
     if (borderless_) return 0;
     if (fullscreen_ || !captionPin_) return DefWindowProcW(window, WM_NCCALCSIZE, wp, lp);
     auto& client = wp ? reinterpret_cast<NCCALCSIZE_PARAMS*>(lp)->rgrc[0] : *reinterpret_cast<RECT*>(lp);
-    if (usesCompactFrame() && !IsZoomed(window)) {
+    if (IsZoomed(window)) {
+        MONITORINFO monitor{sizeof(MONITORINFO)};
+        if (GetMonitorInfoW(MonitorFromRect(&client, MONITOR_DEFAULTTONEAREST), &monitor)) {
+            const RECT work = maximizedWorkArea(monitor);
+            client.left = std::max(client.left, work.left);
+            client.top = std::max(client.top, work.top);
+            client.right = std::min(client.right, work.right);
+            client.bottom = std::min(client.bottom, work.bottom);
+        }
+        captionHeight_ = MulDiv(ui::captionMin, windowDpi(window), 96);
+        return wp && sizingFrame_ ? WVR_REDRAW : 0;
+    }
+    if (usesCompactFrame()) {
         captionHeight_ = MulDiv(ui::captionMin, windowDpi(window), 96);
         compactChromeClient(client);
         return wp && sizingFrame_ ? WVR_REDRAW : 0;
     }
     const RECT frame = client;
     DefWindowProcW(window, WM_NCCALCSIZE, wp, lp);
-    // Preserve native resize borders while keeping maximized content in the monitor work area.
-    const bool maximized = IsZoomed(window) != FALSE;
-    LONG top = std::min(client.top, frame.top + (maximized ? resizeBorder() : 1));
-    MONITORINFO monitor{sizeof(MONITORINFO)};
-    if (maximized && GetMonitorInfoW(MonitorFromRect(&frame, MONITOR_DEFAULTTONEAREST), &monitor)) {
-        top = std::max(top, monitor.rcWork.top);
-        client.left = std::max(client.left, monitor.rcWork.left);
-        client.right = std::min(client.right, monitor.rcWork.right);
-        client.bottom = std::min(client.bottom, monitor.rcWork.bottom);
-    }
+    const LONG top = std::min(client.top, frame.top + 1);
     const int nativeCaption = usesLegacyWindowChrome()
         ? systemMetricAtDpi(SM_CYCAPTION, windowDpi(window)) : 0;
     captionHeight_ = std::max(dip(ui::captionMin), static_cast<int>(client.top - top + nativeCaption));
